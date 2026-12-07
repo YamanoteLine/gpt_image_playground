@@ -1,10 +1,11 @@
 import { zipSync } from 'fflate'
-import type { TaskRecord } from '../types'
+import type { AppSettings, TaskRecord } from '../types'
 import { getImageExtension } from './dataUrl'
 import { trackDataTransfer } from './dataOperations'
-import { getNumberedFileNameBase, sanitizeFileNamePart } from './exportFileName'
+import { getDownloadFileNameBase, getNumberedFileNameBase, sanitizeFileNamePart } from './exportFileName'
 import { ensureImageCached } from './imageCache'
 import { apiFetch, isTauri } from './platform'
+import { embedPromptInPng } from './pngPromptMetadata'
 import { pickSaveDir, saveFile, saveFileToDir, type SaveDir } from './saveFile'
 
 export interface DownloadImagesResult {
@@ -21,9 +22,11 @@ export interface DownloadImagesResult {
 export interface DownloadImageZipEntry {
   imageId: string
   fileNameBase?: string
+  prompt?: string
 }
 
-type TaskOutputZipTask = Pick<TaskRecord, 'id' | 'createdAt' | 'outputImages'>
+type TaskOutputZipTask = Pick<TaskRecord, 'id' | 'createdAt' | 'outputImages' | 'prompt'>
+type DownloadFileNameSettings = Pick<AppSettings, 'downloadFileNameFormat' | 'downloadFileNameText'>
 
 export { formatExportFileTime } from './exportFileName'
 
@@ -58,7 +61,7 @@ export function notifyDownloadResult(
 }
 
 /** dir 为客户端中已选好的保存目录；未传入时，客户端下载多张会先弹出一次目录选择框，单张弹出保存对话框（“默认地址”模式下都直接写入默认保存地址） */
-export async function downloadImageIds(imageIds: string[], fileNameBase = 'images', dir?: SaveDir | null): Promise<DownloadImagesResult> {
+export async function downloadImageIds(imageIds: string[], fileNameBase = 'images', dir?: SaveDir | null, fileNameBases?: string[], imagePrompts?: (string | undefined)[]): Promise<DownloadImagesResult> {
   if (imageIds.length === 0) return { successCount: 0, failCount: 0 }
 
   let successCount = 0
@@ -73,13 +76,14 @@ export async function downloadImageIds(imageIds: string[], fileNameBase = 'image
   return trackDataTransfer(async () => {
     for (let index = 0; index < imageIds.length; index++) {
       try {
-        const blob = await getImageBlob(imageIds[index])
+        const sourceBlob = await getImageBlob(imageIds[index])
+        const blob = imagePrompts?.[index] !== undefined ? await embedPromptInPng(sourceBlob, imagePrompts[index]!) : sourceBlob
         const order = String(index + 1).padStart(2, '0')
-        const fileName = multiple
-          ? `${fileNameBase}-${order}.${getBlobExtension(blob)}`
-          : `${fileNameBase}.${getBlobExtension(blob)}`
+        const rawBase = fileNameBases?.[index] ?? (multiple ? `${fileNameBase}-${order}` : fileNameBase)
+        const base = isTauri && fileNameBases ? sanitizeFileNamePart(rawBase) || `image-${order}` : rawBase
+        const fileName = `${base}.${getBlobExtension(blob)}`
         // 客户端写入文件时不经过浏览器清洗文件名，收藏夹名称等可能含有非法字符
-        const name = isTauri ? sanitizeFileNamePart(fileName) || `image-${order}.${getBlobExtension(blob)}` : fileName
+        const name = isTauri ? sanitizeFileNamePart(fileName, fileNameBases ? Number.MAX_SAFE_INTEGER : 120) || `image-${order}.${getBlobExtension(blob)}` : fileName
         const saved = targetDir ? await saveFileToDir(targetDir, blob, name) : await saveFile(blob, name)
         if (!saved) return { successCount, failCount, canceled: true }
         if (isTauri) location = targetDir?.path ?? saved
@@ -110,9 +114,10 @@ export async function downloadImageEntriesAsZip(entries: DownloadImageZipEntry[]
     for (let index = 0; index < entries.length; index++) {
       const entry = entries[index]
       try {
-        const blob = await getImageBlob(entry.imageId)
+        const sourceBlob = await getImageBlob(entry.imageId)
+        const blob = entry.prompt !== undefined ? await embedPromptInPng(sourceBlob, entry.prompt) : sourceBlob
         const order = String(index + 1).padStart(2, '0')
-        const base = sanitizeFileNamePart(entry.fileNameBase || `image-${order}`) || `image-${order}`
+        const base = sanitizeFileNamePart(entry.fileNameBase || `image-${order}`, Number.MAX_SAFE_INTEGER) || `image-${order}`
         const ext = getBlobExtension(blob)
         let fileName = `${base}.${ext}`
         let duplicateIndex = 2
@@ -131,7 +136,7 @@ export async function downloadImageEntriesAsZip(entries: DownloadImageZipEntry[]
 
     if (successCount > 0) {
       const zipped = zipSync(zipFiles, { level: 6 })
-      const fileName = `${sanitizeFileNamePart(zipFileNameBase) || 'images'}.zip`
+      const fileName = `${sanitizeFileNamePart(zipFileNameBase, Number.MAX_SAFE_INTEGER) || 'images'}.zip`
       if (dir) {
         await saveFileToDir(dir, zipped, fileName)
         location = dir.path
@@ -149,16 +154,28 @@ export async function downloadImageEntriesAsZip(entries: DownloadImageZipEntry[]
   })
 }
 
-export function getTaskOutputImageZipEntries(tasks: TaskOutputZipTask[]): DownloadImageZipEntry[] {
-  return [...tasks]
-    .sort((a, b) => b.createdAt - a.createdAt)
-    .flatMap((task) => getImageZipEntries(task.outputImages || [], `task-${task.id}`))
+export function getTaskOutputImageZipEntries(tasks: TaskOutputZipTask[], settings?: DownloadFileNameSettings, date = new Date()): DownloadImageZipEntry[] {
+  const sortedTasks = [...tasks].sort((a, b) => b.createdAt - a.createdAt)
+  if (!settings || settings.downloadFileNameFormat === 'original') {
+    return sortedTasks.flatMap((task) => getImageZipEntries(task.outputImages || [], `task-${task.id}`, (task.outputImages || []).map(() => task.prompt)))
+  }
+
+  const total = sortedTasks.reduce((count, task) => count + (task.outputImages?.length ?? 0), 0)
+  let index = 0
+  return sortedTasks.flatMap((task) => {
+    const base = getDownloadFileNameBase(settings, task.prompt, `task-${task.id}`, date)
+    return (task.outputImages || []).map((imageId) => {
+      index++
+      return { imageId, fileNameBase: total > 1 ? `${base}-${String(index).padStart(2, '0')}` : base, prompt: task.prompt }
+    })
+  })
 }
 
-export function getImageZipEntries(imageIds: string[], fileNameBase = 'image'): DownloadImageZipEntry[] {
+export function getImageZipEntries(imageIds: string[], fileNameBase = 'image', prompts?: (string | undefined)[]): DownloadImageZipEntry[] {
   return imageIds.map((imageId, index) => ({
     imageId,
     fileNameBase: getNumberedFileNameBase(fileNameBase, index, imageIds.length),
+    ...(prompts?.[index] !== undefined ? { prompt: prompts[index] } : {}),
   }))
 }
 
@@ -181,4 +198,3 @@ function getBlobExtension(blob: Blob): string {
 function delay(ms: number) {
   return new Promise((resolve) => window.setTimeout(resolve, ms))
 }
-

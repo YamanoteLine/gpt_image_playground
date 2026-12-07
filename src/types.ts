@@ -22,6 +22,7 @@ export const ZIP_DOWNLOAD_ROUTE_VALUES = [
 ] as const
 export type ZipDownloadRoute = typeof ZIP_DOWNLOAD_ROUTE_VALUES[number]
 export const DEFAULT_ZIP_DOWNLOAD_ROUTES: ZipDownloadRoute[] = ['task-selection', 'favorite-collection-selection']
+export type DownloadFileNameFormat = 'original' | 'prefix-timestamp' | 'timestamp-suffix' | 'prompt-timestamp' | 'timestamp-prompt'
 export type BuiltInApiProvider = 'openai' | 'google' | 'xai' | 'bytedance' | 'new-api' | 'sb2api-async' | 'fal'
 export type ApiProvider = BuiltInApiProvider | string
 export type CustomProviderTemplate = 'http-image'
@@ -235,6 +236,8 @@ export interface AppSettings {
   batchPromptConcurrency: number
   referenceImageEditAction: ReferenceImageEditAction
   zipDownloadRoutes: ZipDownloadRoute[]
+  downloadFileNameFormat: DownloadFileNameFormat
+  downloadFileNameText: string
   /** 仅客户端：默认保存地址本身由 Rust 侧保存，不在设置中 */
   saveLocationMode: SaveLocationMode
   agentScrollToBottomAfterSubmit: boolean
@@ -452,6 +455,14 @@ export interface TaskRecord {
   agentBatchItemId?: string
   /** Agent 图像工具实际动作 */
   agentToolAction?: 'generate' | 'edit' | 'auto' | string
+  /** 任务被用户打开后置为 true；新完成任务用 false 明确标记为未查看 */
+  galleryViewed?: boolean
+  /** 自动重试任务时短暂显示的提示截止时间 */
+  autoRetryNoticeUntil?: number
+  /** 任务被重试覆盖前累计失败的请求次数 */
+  retryFailureCount?: number
+  /** 任务被重试覆盖前累计成功的请求次数 */
+  retrySuccessCount?: number
 }
 
 export interface FavoriteCollection {

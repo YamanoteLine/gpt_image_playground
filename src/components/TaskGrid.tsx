@@ -8,6 +8,7 @@ import { useDragSelect } from '../hooks/useDragSelect'
 import { useVirtualGrid } from '../hooks/useVirtualGrid'
 import { useVisibleTasks } from '../hooks/usePrivacyMode'
 import { ImageIcon } from './icons'
+import { getGeneratedImageCount, isGalleryTask, isGalleryTaskViewed } from '../lib/taskState'
 import TaskCard from './TaskCard'
 
 export default function TaskGrid() {
@@ -26,6 +27,7 @@ export default function TaskGrid() {
   const gridRef = useRef<HTMLDivElement>(null)
   const lastToastTimeRef = useRef(0)
   const suppressClickUntil = useRef(0)
+  const galleryViewedBaselineAt = useStore((s) => s.galleryViewedBaselineAt)
 
   const filteredTasks = useMemo(() => {
     const sorted = [...tasks].sort((a, b) => b.createdAt - a.createdAt)
@@ -141,6 +143,9 @@ export default function TaskGrid() {
               onEditOutputs={() => editOutputs(task)}
               onDelete={() => handleDelete(task)}
               isSelected={selectedTaskIds.includes(task.id)}
+              isUnviewed={isGalleryTask(task) && task.status === 'done' && getGeneratedImageCount(task) > 0 && !isGalleryTaskViewed(task, galleryViewedBaselineAt)}
+              enableSamePromptSearch
+              onOpenSamePrompt={() => useStore.getState().setSamePromptWindowPrompt(task.prompt)}
             />
           </div>
         ))}

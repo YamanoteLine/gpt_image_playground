@@ -1,9 +1,11 @@
 import React, { useEffect, useState, useRef } from 'react'
+import type { TaskRecord } from '../types'
 import { createPortal } from 'react-dom'
 import { getAppLayer, getTopDialog } from '../lib/dialogLayers'
 import { useStore, addImageFromUrl } from '../store'
 import { canCopyImageToClipboard, copyImageSourceToClipboard, getClipboardFailureMessage } from '../lib/clipboard'
 import { downloadImageEntriesAsZip, downloadImageIds, formatExportFileTime, getDownloadErrorMessage, getImageZipEntries, notifyDownloadResult } from '../lib/downloadImages'
+import { getDownloadFileNameBase } from '../lib/exportFileName'
 import { suppressGlobalClicks } from '../lib/clickSuppression'
 import { ensureImageCached } from '../lib/imageCache'
 import { isIOS } from '../lib/platform'
@@ -113,9 +115,10 @@ export default function ImageContextMenu() {
 
     try {
       let fileNameBase = ''
+      let matchedTask: TaskRecord | undefined
       if (imageId) {
         const tasks = useStore.getState().tasks
-        const matchedTask = tasks.find(t => t.outputImages?.includes(imageId))
+        matchedTask = tasks.find(t => t.outputImages?.includes(imageId))
         if (matchedTask) {
           fileNameBase = `task-${matchedTask.id}`
         } else {
@@ -125,8 +128,9 @@ export default function ImageContextMenu() {
         const timeStr = formatExportFileTime(new Date())
         fileNameBase = `image-${timeStr}`
       }
-
-      const result = await downloadImageIds([imageId || src], fileNameBase)
+      const settings = useStore.getState().settings
+      fileNameBase = getDownloadFileNameBase(settings, matchedTask?.prompt, fileNameBase)
+      const result = await downloadImageIds([imageId || src], fileNameBase, undefined, undefined, matchedTask ? [matchedTask.prompt] : undefined)
       notifyDownloadResult(result, showToast, '下载成功')
     } catch (err) {
       console.error(err)
@@ -155,9 +159,11 @@ export default function ImageContextMenu() {
       }
 
       const settings = useStore.getState().settings
+      const firstTask = useStore.getState().tasks.find((task) => task.outputImages?.includes(outputImageIds[0]))
+      const entries = getImageZipEntries(outputImageIds, getDownloadFileNameBase(settings, firstTask?.prompt, fileNameBase), firstTask ? outputImageIds.map((id) => useStore.getState().tasks.find((task) => task.outputImages?.includes(id))?.prompt) : undefined)
       const result = settings.zipDownloadRoutes.includes('image-context-menu-all')
-        ? await downloadImageEntriesAsZip(getImageZipEntries(outputImageIds, fileNameBase), fileNameBase)
-        : await downloadImageIds(outputImageIds, fileNameBase)
+        ? await downloadImageEntriesAsZip(entries, fileNameBase)
+        : await downloadImageIds(outputImageIds, fileNameBase, undefined, entries.map((entry) => entry.fileNameBase!), entries.map((entry) => entry.prompt))
       notifyDownloadResult(result, showToast)
     } catch (err) {
       console.error(err)

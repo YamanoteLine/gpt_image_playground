@@ -3,6 +3,7 @@ import type { TaskRecord } from '../../types'
 import { removeTaskOutput, retryTask, useStore } from '../../store'
 import { copyTextToClipboard, getClipboardFailureMessage } from '../../lib/clipboard'
 import { downloadImageEntriesAsZip, downloadImageIds, getDownloadErrorMessage, getImageZipEntries, notifyDownloadResult } from '../../lib/downloadImages'
+import { getDownloadFileNameBase } from '../../lib/exportFileName'
 import type { getTaskLifecycle, getTaskOutputSlots } from '../../lib/taskState'
 import { dismissAllTooltips } from '../../lib/tooltipDismiss'
 import { CodeIcon, CopyIcon, DownloadIcon, ExclamationIcon, HistoryIcon, LinkIcon, RefreshIcon, SpinnerIcon, TrashIcon } from '../icons'
@@ -61,7 +62,8 @@ export default function TaskMediaViewer({
   const setLightboxImageId = useStore((s) => s.setLightboxImageId)
   const setConfirmDialog = useStore((s) => s.setConfirmDialog)
   const showToast = useStore((s) => s.showToast)
-  const zipDownloadRoutes = useStore((s) => s.settings.zipDownloadRoutes)
+  const settings = useStore((s) => s.settings)
+  const zipDownloadRoutes = settings.zipDownloadRoutes
   const streamPreviewSrc = useStore((s) => s.streamPreviews[task.id])
   const streamPreviewSlots = useStore((s) => s.streamPreviewSlots[task.id])
   const [streamPreviewLoaded, setStreamPreviewLoaded] = useState(false)
@@ -115,7 +117,8 @@ export default function TaskMediaViewer({
     const id = original ? currentOriginalOutputImageId : currentOutputImageId
     if (!id) return
     try {
-      const result = await downloadImageIds([id], `task-${task.id}${original ? '-orig' : ''}`)
+      const base = getDownloadFileNameBase(settings, task.prompt, `task-${task.id}${original ? '-orig' : ''}`)
+      const result = await downloadImageIds([id], base, undefined, undefined, [task.prompt])
       notifyDownloadResult(result, showToast, original ? '原图下载成功' : '下载成功')
     } catch (err) {
       console.error(err)
@@ -128,10 +131,12 @@ export default function TaskMediaViewer({
     const ids = partial ? streamPartialImageIds : task.outputImages
     if (!ids.length) return
     try {
-      const fileNameBase = `task-${task.id}${partial ? '-partial' : ''}`
+      const fallback = `task-${task.id}${partial ? '-partial' : ''}`
+      const fileNameBase = getDownloadFileNameBase(settings, task.prompt, fallback)
+      const entries = getImageZipEntries(ids, fileNameBase, ids.map(() => task.prompt))
       const result = zipDownloadRoutes.includes(route)
-        ? await downloadImageEntriesAsZip(getImageZipEntries(ids, fileNameBase), fileNameBase)
-        : await downloadImageIds(ids, fileNameBase)
+        ? await downloadImageEntriesAsZip(entries, fileNameBase)
+        : await downloadImageIds(ids, fileNameBase, undefined, entries.map((entry) => entry.fileNameBase!), entries.map((entry) => entry.prompt))
       notifyDownloadResult(result, showToast, partial ? (n) => `下载成功：${n} 张中间步骤图` : undefined)
     } catch (err) {
       console.error(err)
@@ -192,7 +197,7 @@ export default function TaskMediaViewer({
             data-image-id={currentOutputImageId}
             className="saveable-image max-w-[calc(100%-2rem)] max-h-[calc(100%-2rem)] object-contain cursor-pointer"
             onClick={() =>
-              setLightboxImageId(currentOutputImageId, task.outputImages)
+              setLightboxImageId(currentOutputImageId, task.outputImages, task.prompt, {}, null, Math.max(0, task.outputImages.indexOf(currentOutputImageId)))
             }
             alt=""
           />

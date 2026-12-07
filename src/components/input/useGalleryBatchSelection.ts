@@ -1,14 +1,17 @@
-import { useCallback, useMemo } from 'react'
+import { useCallback, useEffect, useMemo } from 'react'
 import { deleteFavoriteCollection, removeMultipleTasks, taskMatchesFilterStatus, taskMatchesSearchQuery, useStore } from '../../store'
 import { ALL_FAVORITES_COLLECTION_ID, getTaskFavoriteCollectionIds } from '../../lib/favoriteState'
 import { useVisibleTasks } from '../../hooks/usePrivacyMode'
+import { getDownloadFileNameBase } from '../../lib/exportFileName'
 import { downloadImageEntriesAsZip, downloadImageIds, formatExportFileTime, getDownloadErrorMessage, getTaskOutputImageZipEntries, notifyDownloadResult } from '../../lib/downloadImages'
 import { pickSaveDir } from '../../lib/saveFile'
 import { isTauri } from '../../lib/platform'
 import { getCollectionTasks } from '../favorites/favoriteUtils'
 
 export function useGalleryBatchSelection() {
-  const zipDownloadRoutes = useStore((s) => s.settings.zipDownloadRoutes)
+  const appMode = useStore((s) => s.appMode)
+  const settings = useStore((s) => s.settings)
+  const zipDownloadRoutes = settings.zipDownloadRoutes
   const showToast = useStore((s) => s.showToast)
   const setConfirmDialog = useStore((s) => s.setConfirmDialog)
   const selectedTaskIds = useStore((s) => s.selectedTaskIds)
@@ -105,9 +108,8 @@ export function useGalleryBatchSelection() {
     setConfirmDialog({
       title: '批量删除',
       message: `确定要删除选中的 ${selectedTaskIds.length} 个任务吗？`,
-      action: () => {
-        removeMultipleTasks(selectedTaskIds)
-      },
+      confirmOnDeleteKey: true,
+      action: () => removeMultipleTasks(selectedTaskIds),
     })
   }, [selectedTaskIds, setConfirmDialog])
 
@@ -120,11 +122,14 @@ export function useGalleryBatchSelection() {
     }
 
     try {
-      const timeStr = formatExportFileTime(new Date())
-      const fileNameBase = `batch-${timeStr}`
+      const now = new Date()
+      const timeStr = formatExportFileTime(now)
+      const fileNameBase = getDownloadFileNameBase(settings, selectedTasks.length === 1 ? selectedTasks[0].prompt : undefined, `batch-${timeStr}`, now)
+      const entries = getTaskOutputImageZipEntries(selectedTasks, settings, now)
+      const custom = settings.downloadFileNameFormat !== 'original'
       const result = zipDownloadRoutes.includes('task-selection')
-        ? await downloadImageEntriesAsZip(getTaskOutputImageZipEntries(selectedTasks), fileNameBase)
-        : await downloadImageIds(imageIds, fileNameBase)
+        ? await downloadImageEntriesAsZip(entries, fileNameBase)
+        : await downloadImageIds(custom ? entries.map((entry) => entry.imageId) : imageIds, fileNameBase, undefined, custom ? entries.map((entry) => entry.fileNameBase!) : undefined, custom ? entries.map((entry) => entry.prompt) : undefined)
       if (result.canceled) return
       notifyDownloadResult(result, showToast)
     } catch (err) {
@@ -132,7 +137,7 @@ export function useGalleryBatchSelection() {
       showToast(getDownloadErrorMessage(err), 'error')
     }
     clearSelection()
-  }, [tasks, selectedTaskIds, zipDownloadRoutes, showToast, clearSelection])
+  }, [tasks, selectedTaskIds, zipDownloadRoutes, showToast, clearSelection, settings])
 
   const handleDownloadSelectedFavoriteCollections = useCallback(async () => {
     const selectedIdSet = new Set(selectedFavoriteCollectionIds)
@@ -152,14 +157,14 @@ export function useGalleryBatchSelection() {
       const dir = isTauri && selectedCollections.length > 1 ? await pickSaveDir() : null
       if (isTauri && selectedCollections.length > 1 && !dir) return
       for (const collection of selectedCollections) {
-        const entries = getTaskOutputImageZipEntries(collection.tasks)
+        const entries = getTaskOutputImageZipEntries(collection.tasks, settings)
         if (entries.length === 0) continue
         const zipName = collection.id === ALL_FAVORITES_COLLECTION_ID
           ? `favorites-all-${timeStr}`
           : `favorites-${collection.name}-${timeStr}`
         const result = useZipDownload
           ? await downloadImageEntriesAsZip(entries, zipName, dir)
-          : await downloadImageIds(entries.map((entry) => entry.imageId), zipName, dir)
+          : await downloadImageIds(entries.map((entry) => entry.imageId), zipName, dir, settings.downloadFileNameFormat === 'original' ? undefined : entries.map((entry) => entry.fileNameBase!), entries.map((entry) => entry.prompt))
         if (result.canceled) return
         successCount += result.successCount
         failCount += result.failCount
@@ -185,7 +190,7 @@ export function useGalleryBatchSelection() {
       showToast(getDownloadErrorMessage(err), 'error')
     }
     clearFavoriteCollectionSelection()
-  }, [clearFavoriteCollectionSelection, favoriteCollectionCards, selectedFavoriteCollectionIds, zipDownloadRoutes, showToast])
+  }, [clearFavoriteCollectionSelection, favoriteCollectionCards, selectedFavoriteCollectionIds, zipDownloadRoutes, showToast, settings])
 
   const handleDeleteSelectedFavoriteCollections = useCallback(() => {
     const selectedIdSet = new Set(selectedFavoriteCollectionIds)
@@ -222,6 +227,23 @@ export function useGalleryBatchSelection() {
       },
     })
   }, [clearFavoriteCollectionSelection, defaultFavoriteCollectionId, favoriteCollections, selectedFavoriteCollectionIds, setConfirmDialog, showToast, tasks])
+
+  useEffect(() => {
+    if (appMode !== 'gallery' || (!selectedTaskIds.length && !(inCollectionOverview && selectedFavoriteCollectionIds.length))) return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Delete' || event.repeat || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+      const target = event.target instanceof HTMLElement ? event.target : null
+      if (target?.isContentEditable || target?.closest('input, textarea, select, [contenteditable="true"], [role="textbox"]')) return
+      if (window.getSelection()?.isCollapsed === false) return
+      const state = useStore.getState()
+      if (state.confirmDialog || state.showSettings || state.detailTaskId || state.lightboxImageId || state.maskEditorImageId || state.sketchBoard || state.privacyMode || state.supportPromptOpen) return
+      event.preventDefault()
+      if (inCollectionOverview && selectedFavoriteCollectionIds.length) handleDeleteSelectedFavoriteCollections()
+      else if (selectedTaskIds.length) handleDeleteSelected()
+    }
+    document.addEventListener('keydown', handleKeyDown)
+    return () => document.removeEventListener('keydown', handleKeyDown)
+  }, [appMode, handleDeleteSelected, handleDeleteSelectedFavoriteCollections, inCollectionOverview, selectedFavoriteCollectionIds.length, selectedTaskIds.length])
 
   const showFavoriteCollectionBatchBar = inCollectionOverview && selectedFavoriteCollectionIds.length > 0
   const showTaskBatchBar = !showFavoriteCollectionBatchBar && selectedTaskIds.length > 0

@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import type { TaskRecord } from '../types'
 import { getGeneratedImageCount, getTaskLifecycle } from '../lib/taskState'
-import { useStore, retryTask } from '../store'
+import { markGalleryTaskViewed, useStore, retryTask } from '../store'
+import { subscribeToGalleryTaskViewed } from '../lib/galleryTaskViewed'
 import { ensureImageThumbnailCached, subscribeImageThumbnail } from '../lib/imageCache'
 import { useNearViewport } from '../hooks/useNearViewport'
 import { useSwipeSelect } from '../hooks/useSwipeSelect'
@@ -11,7 +12,8 @@ import { getParamDisplay, ActualValueBadge } from '../lib/paramDisplay'
 import { DEFAULT_FAL_MODEL, DEFAULT_IMAGES_MODEL } from '../providers/profileConfig'
 import { isAgentTaskPromptPending } from '../lib/taskPromptDisplay'
 import { getTaskPromptText } from '../lib/promptImageMentions'
-import { CheckIcon, CloseIcon, CodeIcon, EditIcon, ExclamationIcon, FavoriteIcon, HistoryIcon, ImageIcon, RefreshIcon, SparklesIcon, SpinnerIcon, TransparentBgIcon, TrashIcon } from './icons'
+import { getTaskFailureCount } from '../lib/promptSuccessStats'
+import { CheckIcon, CloseIcon, CodeIcon, EditIcon, ExclamationIcon, FavoriteIcon, HistoryIcon, ImageIcon, RefreshIcon, SearchIcon, SparklesIcon, SpinnerIcon, TransparentBgIcon, TrashIcon } from './icons'
 import { TooltipButton } from './TooltipButton'
 
 interface Props {
@@ -22,6 +24,9 @@ interface Props {
   onClick: (e: React.MouseEvent | React.TouchEvent) => void
   isSelected?: boolean
   disableSwipe?: boolean
+  isUnviewed?: boolean
+  enableSamePromptSearch?: boolean
+  onOpenSamePrompt?: (prompt: string) => void
 }
 
 export default function TaskCard({
@@ -32,12 +37,17 @@ export default function TaskCard({
   onClick,
   isSelected,
   disableSwipe,
+  isUnviewed = false,
+  enableSamePromptSearch = false,
+  onOpenSamePrompt,
 }: Props) {
   const [thumbSrc, setThumbSrc] = useState<string>('')
   const [coverRatio, setCoverRatio] = useState<string>('')
   const [coverSize, setCoverSize] = useState<string>('')
   const [now, setNow] = useState(Date.now())
   const [streamPreviewLoaded, setStreamPreviewLoaded] = useState(false)
+  const [viewedLocally, setViewedLocally] = useState(false)
+  const [showAutoRetryNotice, setShowAutoRetryNotice] = useState((task.autoRetryNoticeUntil ?? 0) > Date.now())
   const toggleTaskSelection = useStore((s) => s.toggleTaskSelection)
   const settings = useStore((s) => s.settings)
   const openFavoritePicker = useStore((s) => s.openFavoritePicker)
@@ -51,6 +61,15 @@ export default function TaskCard({
   })
   // 虚拟列表会多渲染上下各一屏；仍等卡片接近可视区域再读缩略图，快速拖动滚动条时一闪而过的卡片不必读取
   const nearViewport = useNearViewport(swipe.cardRef)
+
+  useEffect(() => subscribeToGalleryTaskViewed(task.id, () => setViewedLocally(true)), [task.id])
+  useEffect(() => {
+    const remaining = (task.autoRetryNoticeUntil ?? 0) - Date.now()
+    setShowAutoRetryNotice(remaining > 0)
+    if (remaining <= 0) return
+    const timer = window.setTimeout(() => setShowAutoRetryNotice(false), remaining)
+    return () => window.clearTimeout(timer)
+  }, [task.id, task.autoRetryNoticeUntil])
 
   useEffect(() => {
     setStreamPreviewLoaded(false)
@@ -170,6 +189,8 @@ export default function TaskCard({
             ? 'border-blue-400 generating'
             : isSelected
             ? 'gallery-card-selected'
+            : isUnviewed && !viewedLocally
+            ? 'border-blue-400 shadow-md ring-2 ring-blue-400/40'
             : 'gallery-card-idle'
         }`}
         onClick={(e) => {
@@ -177,6 +198,11 @@ export default function TaskCard({
             e.preventDefault()
             e.stopPropagation()
             return
+          }
+          const selectionClick = 'metaKey' in e && (e.metaKey || e.ctrlKey)
+          if (!selectionClick) {
+            if (isUnviewed && !viewedLocally) setViewedLocally(true)
+            markGalleryTaskViewed(task)
           }
           onClick(e)
         }}
@@ -201,6 +227,8 @@ export default function TaskCard({
           }
         }}
       >
+        {isUnviewed && !viewedLocally && !isSelected && <span className="absolute right-2 top-2 z-10 rounded-md bg-blue-600 px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-white shadow-sm">NEW</span>}
+        {showAutoRetryNotice && <span className="pointer-events-none absolute inset-x-0 top-1 z-20 text-center text-[10px] font-semibold text-blue-500">已重试</span>}
         {/* 选中时的角标 */}
       {isSelected && (
         <div className="absolute top-2 right-2 z-10 w-5 h-5 bg-blue-500 rounded-full flex items-center justify-center shadow-sm">
@@ -310,7 +338,7 @@ export default function TaskCard({
           </div>
           <div className="mt-auto flex flex-col gap-1.5">
             {/* 参数与信息：横向滚动 */}
-            <div 
+            <div
               data-tag-scroll-area
               className="flex overflow-x-auto hide-scrollbar pt-0.5 gap-1.5 whitespace-nowrap mask-edge-r min-w-0 pr-2"
               onTouchStart={(e) => e.stopPropagation()}
@@ -428,6 +456,14 @@ export default function TaskCard({
               onTouchEnd={(e) => e.stopPropagation()}
               onTouchCancel={(e) => e.stopPropagation()}
             >
+              {enableSamePromptSearch && onOpenSamePrompt && task.prompt.trim() && (
+                <>
+                  {getTaskFailureCount(task) > 0 && <span className="whitespace-nowrap text-[9px] font-semibold leading-none text-red-500">{getTaskFailureCount(task)}次</span>}
+                    <TooltipButton tooltip="查找相同 Prompt 的任务" onClick={() => onOpenSamePrompt(task.prompt)} className="p-1.5 rounded-md hover:bg-tint-blue text-fg-faint hover:text-tone-blue transition">
+                    <SearchIcon className="w-4 h-4" />
+                  </TooltipButton>
+                </>
+              )}
               {(phase === 'error' || (task.status === 'done' && settings.alwaysShowRetryButton)) && (
                 <TooltipButton
                   tooltip="重试任务"

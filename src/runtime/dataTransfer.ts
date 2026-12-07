@@ -19,6 +19,7 @@ import { migrateImagesToBlob } from '../lib/imageBlob'
 import { remapProfileHistory } from '../lib/profileHistory'
 import { hasActiveDataOperations, runExclusiveDataOperation } from '../lib/dataOperations'
 import { formatExportFileTime } from '../lib/exportFileName'
+import { buildTaskArchive } from '../lib/taskArchive'
 import {
   buildExportZip, createExportBlob, getExportZipPlan, MAX_EXPORT_ZIP_BYTES, readExportZip,
   readExportZipFileAsDataUrl, readExportZipManifest,
@@ -78,6 +79,10 @@ function scheduleImageBlobMigration() {
 
 /** 初始化：从 IndexedDB 加载任务与同步状态，按需恢复输入图片，并清理孤立图片 */
 export async function initStore(applyPresetSettings?: () => Promise<void>) {
+  // 旧任务在首次启动时建立已查看基线；后续只标记用户实际打开的任务。
+  if (useStore.getState().galleryViewedBaselineAt === null) {
+    useStore.setState({ galleryViewedBaselineAt: Date.now() })
+  }
   const legacyAgentConversations = normalizeAgentConversations(useStore.getState().agentConversations)
   const [storedTasks, conversations, imageIds] = await Promise.all([
     getAllTasks(),
@@ -398,6 +403,33 @@ export async function exportData(options: ExportOptions = { exportConfig: true, 
   }, () => {
     useStore.getState().showToast('正在进行数据操作，请稍后再试', 'error')
   })
+}
+
+/** 导出可离线浏览的轻量任务档案；只读取档案所需的缩略图，避免复制全尺寸成品。 */
+export async function exportTaskArchive() {
+  await runExclusiveDataOperation('export', async () => {
+    const signal = startDataProgress('export', true)
+    try {
+      const state = useStore.getState()
+      if (hasActiveDataOperations(state.tasks, state.agentConversations, state.batchProgress)) throw new Error('有任务正在进行，完成或停止后再导出。')
+      updateDataProgress('读取任务记录')
+      const tasks = await getAllTasks()
+      throwIfAborted(signal)
+      const { blob } = await buildTaskArchive(tasks, {
+        exportedAt: Date.now(),
+        signal,
+        onProgress: (stage, done, total) => updateDataProgress(stage, done, total, 'image'),
+      })
+      throwIfAborted(signal)
+      const fileName = `gpt-image-playground-task-archive_${formatExportFileTime(new Date())}.zip`
+      const saved = await saveFile(blob, fileName, { signal, onProgress: (written, total) => updateDataProgress('保存轻量任务档案', written, total, 'byte') })
+      if (saved) useStore.getState().showToast(isTauri ? `轻量任务档案已导出到 ${saved}` : '轻量任务档案已导出', 'success')
+    } catch (error) {
+      if (!signal.aborted) useStore.getState().showToast(`导出轻量任务档案失败，${error instanceof Error ? error.message : String(error)}`, 'error')
+    } finally {
+      endDataProgress()
+    }
+  }, () => useStore.getState().showToast('正在进行数据操作，请稍后再试', 'error'))
 }
 
 export interface ImportOptions {

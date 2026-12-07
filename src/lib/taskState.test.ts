@@ -17,6 +17,7 @@ import {
   mapActualParamsByImage,
   mapRevisedPromptsByImage,
   markInterruptedRunningTasks,
+  isGalleryTaskViewed,
 } from './taskState'
 
 it('草稿与响应接受定义表中的质量选项，各自处理未知值', () => {
@@ -173,6 +174,23 @@ describe('task lifecycle patches', () => {
     expect(getTaskLifecycle({ ...custom, customRecoverable: false })).toBe('error')
     expect(getTaskLifecycle({ ...custom, customTaskId: undefined })).toBe('error')
     expect(getTaskLifecycle({ ...custom, status: 'running' })).toBe('running')
+  })
+})
+
+describe('画廊任务已查看基线', () => {
+  const baselineAt = 10
+
+  it('把首次启动前已完成的任务视为已查看，后续完成和 Agent 任务不受影响', () => {
+    expect(isGalleryTaskViewed(task({ finishedAt: 9 }), baselineAt)).toBe(true)
+    expect(isGalleryTaskViewed(task({ finishedAt: 11 }), baselineAt)).toBe(false)
+    expect(isGalleryTaskViewed(task({ status: 'running', finishedAt: null }), baselineAt)).toBe(false)
+    expect(isGalleryTaskViewed(task({ sourceMode: 'agent', finishedAt: 9 }), baselineAt)).toBe(false)
+  })
+
+  it('显式已查看/未查看标记优先于时间戳，未设置基线时按未查看处理', () => {
+    expect(isGalleryTaskViewed(task({ galleryViewed: true, finishedAt: 11 }), baselineAt)).toBe(true)
+    expect(isGalleryTaskViewed(task({ galleryViewed: false, finishedAt: 9 }), baselineAt)).toBe(false)
+    expect(isGalleryTaskViewed(task({ finishedAt: 9 }), null)).toBe(false)
   })
 })
 

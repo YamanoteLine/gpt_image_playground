@@ -22,6 +22,7 @@ import TaskGrid from './components/TaskGrid'
 import AgentWorkspace from './components/AgentWorkspace'
 import InputBar from './components/InputBar'
 import DetailModal from './components/DetailModal'
+import SamePromptTasksWindow from './components/SamePromptTasksWindow'
 import Lightbox from './components/Lightbox'
 import SettingsModal from './components/SettingsModal'
 import UpdateModal from './components/UpdateModal'
@@ -33,6 +34,7 @@ import MaskEditorModal from './components/MaskEditorModal'
 import SketchBoardModal from './components/SketchBoardModal'
 import TitleBar from './components/TitleBar'
 import ImageContextMenu from './components/ImageContextMenu'
+import MetadataViewer from './components/MetadataViewer'
 import SupportPromptModal from './components/SupportPromptModal'
 import AnnouncementModal from './components/AnnouncementModal'
 import { preloadMarkdownRenderer } from './components/MarkdownRenderer'
@@ -60,6 +62,7 @@ export default function App() {
   const privacyModeEpoch = useStore((s) => s.privacyModeEpoch)
   const settingsModalEpoch = useStore((s) => s.settingsModalEpoch)
   const [startupImportDone, setStartupImportDone] = useState(false)
+  const [metadataViewerOpen, setMetadataViewerOpen] = useState(false)
   useDockerApiUrlMigrationNotice()
   useAppFonts()
   useColorMode()
@@ -241,8 +244,13 @@ export default function App() {
   return (
     <>
       <div data-page-scroll>
-        <Header />
-        {appMode === 'agent' ? (
+        <Header
+          metadataViewerOpen={metadataViewerOpen}
+          onToggleMetadataViewer={() => setMetadataViewerOpen((open) => !open)}
+        />
+        {metadataViewerOpen ? (
+          <MetadataViewer onClose={() => setMetadataViewerOpen(false)} />
+        ) : appMode === 'agent' ? (
           <AgentWorkspace />
         ) : (
           <main data-home-main data-drag-select-surface className="pb-48">
@@ -253,8 +261,11 @@ export default function App() {
           </main>
         )}
       </div>
-      <InputBar key={`input-${privacyModeEpoch}`} />
+      <div className={metadataViewerOpen ? 'hidden' : undefined}>
+        <InputBar key={`input-${privacyModeEpoch}`} />
+      </div>
       <DetailModal key={`detail-${privacyModeEpoch}`} />
+      <SamePromptTasksWindow />
       <Lightbox key={`lightbox-${privacyModeEpoch}`} />
       <SettingsModal key={`settings-${settingsModalEpoch}`} />
       <UpdateModal />

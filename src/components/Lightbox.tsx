@@ -1,11 +1,11 @@
+import { createPortal } from 'react-dom'
 import { useEffect, useState, useRef, useCallback } from 'react'
 import type { ImageComment } from '../types'
 import { createInputImageFromFile, deleteImageIfUnreferenced, useStore } from '../store'
-import { useCloseOnEscape } from '../hooks/useCloseOnEscape'
-import { usePreventBackgroundScroll } from '../hooks/usePreventBackgroundScroll'
+import { useDialogLayer } from '../hooks/useDialogLayer'
 import { createMaskPreviewDataUrl } from '../lib/canvasImage'
 import { suppressGlobalClicks } from '../lib/clickSuppression'
-import { ensureImageCached, getCachedImage } from '../lib/imageCache'
+import { ensureImageCached, getCachedImage, loadTemporaryImageThumbnail } from '../lib/imageCache'
 import { getTopDialog } from '../lib/dialogLayers'
 import { getImageComments } from '../lib/promptImageMentions'
 import { getInputImageProfile, getImageEditSupport } from '../domain/image'
@@ -19,8 +19,45 @@ const SWIPE_INTENT_THRESHOLD = 10
 const SWIPE_ACTION_THRESHOLD = 40
 const DOUBLE_TAP_DELAY = 350
 const DOUBLE_TAP_DISTANCE = 40
+const THUMBNAIL_RAIL_SIZE = 5
 
 type TouchIntent = 'none' | 'horizontal-swipe' | 'vertical-move' | 'zoom-pan' | 'pinch'
+
+function LightboxThumbnail({ imageId, index, active, onSelect }: { imageId: string; index: number; active: boolean; onSelect: () => void }) {
+  const [src, setSrc] = useState('')
+
+  useEffect(() => {
+    let mounted = true
+    let release: (() => void) | undefined
+    setSrc('')
+    void loadTemporaryImageThumbnail(imageId).then((thumbnail) => {
+      if (!thumbnail) return
+      if (!mounted) {
+        thumbnail.release()
+        return
+      }
+      release = thumbnail.release
+      setSrc(thumbnail.src)
+    }).catch(() => {})
+    return () => {
+      mounted = false
+      release?.()
+    }
+  }, [imageId])
+
+  return (
+    <button
+      type="button"
+      onClick={(event) => { event.stopPropagation(); onSelect() }}
+      aria-label={`查看第 ${index + 1} 张图`}
+      aria-current={active ? 'true' : undefined}
+      className={`relative h-12 w-12 shrink-0 overflow-hidden rounded-lg border bg-black/40 transition sm:h-14 sm:w-14 ${active ? 'border-blue-400 ring-2 ring-blue-400/70' : 'border-white/20 opacity-70 hover:opacity-100'}`}
+    >
+      {src ? <img src={src} alt="" loading="lazy" className="h-full w-full object-cover" /> : <span className="flex h-full w-full items-center justify-center text-[10px] text-white/70">{index + 1}</span>}
+      <span className="absolute bottom-0 right-0 rounded-tl bg-black/65 px-1 text-[9px] leading-4 text-white">{index + 1}</span>
+    </button>
+  )
+}
 
 function clamp(v: number, min: number, max: number) {
   return Math.max(min, Math.min(max, v))
@@ -29,6 +66,7 @@ function clamp(v: number, min: number, max: number) {
 export default function Lightbox() {
   const lightboxImageId = useStore((s) => s.lightboxImageId)
   const lightboxImageList = useStore((s) => s.lightboxImageList)
+  const lightboxImageIndex = useStore((s) => s.lightboxImageIndex)
   const setLightboxImageId = useStore((s) => s.setLightboxImageId)
   const maskDraft = useStore((s) => s.maskDraft)
   const clearMaskDraft = useStore((s) => s.clearMaskDraft)
@@ -52,8 +90,7 @@ export default function Lightbox() {
   const [maskPreviewSrc, setMaskPreviewSrc] = useState('')
 
   const close = useCallback(() => setLightboxImageId(null), [setLightboxImageId])
-  useCloseOnEscape(Boolean(lightboxImageId), close)
-  usePreventBackgroundScroll(Boolean(lightboxImageId))
+  const dialogLayer = useDialogLayer(close, 'app-dialogs', Boolean(lightboxImageId))
 
   // 图片加载
   useEffect(() => {
@@ -138,14 +175,16 @@ export default function Lightbox() {
   }, [src, maskImageSrc])
 
   // 导航
-  const currentIndex = lightboxImageId ? lightboxImageList.indexOf(lightboxImageId) : -1
+  const currentIndex = lightboxImageId && lightboxImageList[lightboxImageIndex] === lightboxImageId
+    ? lightboxImageIndex
+    : lightboxImageId ? lightboxImageList.indexOf(lightboxImageId) : -1
   const total = lightboxImageList.length
   const showNav = total > 1
 
   const goTo = useCallback((idx: number) => {
     if (lightboxImageList.length === 0) return
     const wrapped = ((idx % lightboxImageList.length) + lightboxImageList.length) % lightboxImageList.length
-    setLightboxImageId(lightboxImageList[wrapped], lightboxImageList, lightboxCommentPrompt, lightboxMarkupIds, lightboxContext)
+    setLightboxImageId(lightboxImageList[wrapped], lightboxImageList, lightboxCommentPrompt, lightboxMarkupIds, lightboxContext, wrapped)
   }, [lightboxCommentPrompt, lightboxImageList, lightboxMarkupIds, lightboxContext, setLightboxImageId])
 
   const goPrev = useCallback(() => { if (showNav) goTo(currentIndex - 1) }, [showNav, currentIndex, goTo])
@@ -190,13 +229,14 @@ export default function Lightbox() {
       }
 
       replaceInputImage(targetIdx, image)
-      const nextList = lightboxImageList.map((id) => id === targetId ? image.id : id)
-      setLightboxImageId(image.id, nextList, lightboxCommentPrompt, lightboxMarkupIds, lightboxContext)
+      const nextList = lightboxImageList.slice()
+      nextList[currentIndex] = image.id
+      setLightboxImageId(image.id, nextList, lightboxCommentPrompt, lightboxMarkupIds, lightboxContext, currentIndex)
       showToast('参考图已替换', 'success')
     } catch (err) {
       showToast(`参考图替换失败：${err instanceof Error ? err.message : String(err)}`, 'error')
     }
-  }, [lightboxCommentPrompt, lightboxImageList, lightboxMarkupIds, lightboxContext, replaceInputImage, setLightboxImageId, showToast])
+  }, [currentIndex, lightboxCommentPrompt, lightboxImageList, lightboxMarkupIds, lightboxContext, replaceInputImage, setLightboxImageId, showToast])
 
   const editInputImage = useCallback(() => {
     if (!lightboxImageId || !isInputImage || !src) return
@@ -265,20 +305,24 @@ export default function Lightbox() {
   useEffect(() => {
     if (!lightboxImageId || !showNav) return
     const onKey = (e: KeyboardEvent) => {
-      if (getTopDialog()) return
+      // Lightbox is a real dialog layer above the still-open task detail. Only
+      // dialogs opened above it (for example, a confirmation) should block it.
+      if (getTopDialog() !== dialogLayer || e.isComposing || e.repeat || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+      const target = e.target instanceof HTMLElement ? e.target : null
+      if (target?.closest('input, textarea, select, [contenteditable="true"], [role="textbox"]')) return
       if (e.key === 'ArrowLeft') { e.preventDefault(); goPrev() }
       if (e.key === 'ArrowRight') { e.preventDefault(); goNext() }
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [lightboxImageId, showNav, goPrev, goNext])
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [dialogLayer, lightboxImageId, showNav, goPrev, goNext])
 
-  if (!lightboxImageId || !src) return null
+  if (!lightboxImageId) return null
 
   // 打开预览的入口（输入栏、任务详情、Agent 消息）会传入对应的提示词，图片在列表中的位置即其序号
   const comments = lightboxCommentPrompt != null && currentIndex >= 0 ? getImageComments(lightboxCommentPrompt, currentIndex) : []
 
-  return (
+  return createPortal(src ? (
     <>
       <LightboxInner
         src={src}
@@ -292,6 +336,8 @@ export default function Lightbox() {
         total={total}
         onPrev={goPrev}
         onNext={goNext}
+        imageList={lightboxImageList}
+        onSelectImage={goTo}
         showInputActions={isInputImage}
         onReplace={openReplaceFilePicker}
         onRemoveMask={maskDraft?.targetImageId === lightboxImageId && maskDisabledReason ? () => {
@@ -308,7 +354,11 @@ export default function Lightbox() {
         onChange={handleReplaceFileUpload}
       />
     </>
-  )
+  ) : (
+    <div data-lightbox-root className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 backdrop-blur-md dark:bg-black/70" role="dialog" aria-modal="true" aria-label="正在加载图像" onClick={close}>
+      <span className="h-8 w-8 animate-spin rounded-full border-2 border-white/30 border-t-white" />
+    </div>
+  ), dialogLayer)
 }
 
 interface LightboxInnerProps {
@@ -323,6 +373,8 @@ interface LightboxInnerProps {
   total: number
   onPrev: () => void
   onNext: () => void
+  imageList: string[]
+  onSelectImage: (index: number) => void
   showInputActions: boolean
   onReplace: () => void
   onRemoveMask?: () => void
@@ -330,7 +382,7 @@ interface LightboxInnerProps {
 }
 
 /** 内部组件：保证挂载时 DOM 已经存在，所有 ref / effect 都可靠 */
-function LightboxInner({ src, comments, imageId, markupImageId, maskPreviewSrc, onClose, showNav, currentIndex, total, onPrev, onNext, showInputActions, onReplace, onRemoveMask, onEdit }: LightboxInnerProps) {
+function LightboxInner({ src, comments, imageId, markupImageId, maskPreviewSrc, onClose, showNav, currentIndex, total, onPrev, onNext, imageList, onSelectImage, showInputActions, onReplace, onRemoveMask, onEdit }: LightboxInnerProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const openedAtRef = useRef(Date.now())
 
@@ -773,6 +825,8 @@ function LightboxInner({ src, comments, imageId, markupImageId, maskPreviewSrc, 
 
   const navBtnClass =
     'absolute top-1/2 -translate-y-1/2 p-2 rounded-full bg-white/80 text-gray-800 hover:bg-white dark:bg-black/40 dark:text-white dark:hover:bg-black/60 transition-all z-10 backdrop-blur-sm shadow-md border border-gray-200/50 dark:border-transparent'
+  const thumbnailStart = Math.max(0, Math.min(currentIndex - Math.floor(THUMBNAIL_RAIL_SIZE / 2), imageList.length - THUMBNAIL_RAIL_SIZE))
+  const visibleThumbnails = imageList.slice(thumbnailStart, thumbnailStart + THUMBNAIL_RAIL_SIZE)
 
   return (
     <div
@@ -796,7 +850,7 @@ function LightboxInner({ src, comments, imageId, markupImageId, maskPreviewSrc, 
           <img
             src={src}
             data-image-id={imageId}
-            className="saveable-image max-w-[90vw] max-h-[70vh] sm:max-w-[85vw] sm:max-h-[75vh] object-contain rounded-lg shadow-2xl"
+            className={`saveable-image ${showNav ? 'max-w-[calc(90vw_-_68px)] sm:max-w-[calc(85vw_-_88px)]' : 'max-w-[90vw] sm:max-w-[85vw]'} max-h-[70vh] sm:max-h-[75vh] object-contain rounded-lg shadow-2xl`}
             onDragStart={(e) => e.preventDefault()}
             alt=""
           />
@@ -858,7 +912,7 @@ function LightboxInner({ src, comments, imageId, markupImageId, maskPreviewSrc, 
             </svg>
           </button>
           <button
-            className={`${navBtnClass} right-3 sm:right-5`}
+            className={`${navBtnClass} right-[4.75rem] sm:right-[5.75rem]`}
             onClick={(e) => { e.stopPropagation(); goNext() }}
           >
             <svg className="w-5 h-5 sm:w-6 sm:h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -904,6 +958,23 @@ function LightboxInner({ src, comments, imageId, markupImageId, maskPreviewSrc, 
             {currentIndex + 1} / {total}
           </span>
         </div>
+      )}
+      {showNav && (
+        <nav
+          aria-label="图像缩略图"
+          className="absolute right-2 top-1/2 z-20 flex max-h-[min(66vh,420px)] -translate-y-1/2 flex-col items-center gap-1.5 overflow-y-auto rounded-xl border border-white/15 bg-black/35 p-1.5 shadow-xl backdrop-blur-md sm:right-5 sm:gap-2 sm:p-2"
+          onClick={(event) => event.stopPropagation()}
+          onWheel={(event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            if (Math.abs(event.deltaY) >= Math.abs(event.deltaX) && event.deltaY !== 0) onSelectImage(currentIndex + (event.deltaY > 0 ? 1 : -1))
+          }}
+        >
+          {visibleThumbnails.map((thumbnailId, offset) => {
+            const index = thumbnailStart + offset
+            return <LightboxThumbnail key={`${thumbnailId}-${index}`} imageId={thumbnailId} index={index} active={index === currentIndex} onSelect={() => onSelectImage(index)} />
+          })}
+        </nav>
       )}
     </div>
   )

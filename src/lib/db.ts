@@ -5,7 +5,8 @@ import { isTauri } from './platform'
 import { normalizeTaskImageMetadata } from './taskState'
 import { hasImageDimensions } from './size'
 
-const THUMBNAIL_MAX_SIZE = 720
+export const CURRENT_THUMBNAIL_MAX_SIZE = 720
+const THUMBNAIL_MAX_SIZE = CURRENT_THUMBNAIL_MAX_SIZE
 const THUMBNAIL_QUALITY = 0.9
 const THUMBNAIL_VERSION = 2
 

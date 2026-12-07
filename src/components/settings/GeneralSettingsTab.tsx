@@ -376,6 +376,25 @@ export default function GeneralSettingsTab({
           )}
         />
       </section>
+      <section className="space-y-4">
+        <h4 className="text-sm font-bold text-fg">下载</h4>
+        <SettingRow
+          label="下载图像命名方式"
+          control={(
+            <div className="w-48 shrink-0">
+              <Select value={draft.downloadFileNameFormat} onChange={(val) => commitSettings({ ...draft, downloadFileNameFormat: val as AppSettings['downloadFileNameFormat'] })} options={[
+                { label: '保持原命名', value: 'original' }, { label: '自定义前缀 + 日期时间', value: 'prefix-timestamp' },
+                { label: '日期时间 + 自定义后缀', value: 'timestamp-suffix' }, { label: '完整提示词 + 日期时间', value: 'prompt-timestamp' },
+                { label: '日期时间 + 完整提示词', value: 'timestamp-prompt' },
+              ]} className={SETTING_SELECT_SM_CLASS} />
+            </div>
+          )}
+          description="PNG 下载会把完整提示词写入 XMP 元数据；文件名长度受系统限制。"
+        />
+        {draft.downloadFileNameFormat !== 'original' && draft.downloadFileNameFormat !== 'prompt-timestamp' && draft.downloadFileNameFormat !== 'timestamp-prompt' && (
+          <label className="block text-xs text-fg-muted">自定义前缀或后缀<input value={draft.downloadFileNameText} onChange={(event) => commitSettings({ ...draft, downloadFileNameText: event.target.value })} className="mt-1 w-full rounded-lg bg-fill px-3 py-2 text-fg-body" /></label>
+        )}
+      </section>
       {isTauri && <ProxySettingsSection />}
       <section className="space-y-4">
         <h4 className="text-sm font-bold text-fg">更新</h4>

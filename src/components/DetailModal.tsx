@@ -2,6 +2,8 @@ import { useEffect, useState, useMemo } from 'react'
 import { createPortal } from 'react-dom'
 import { usesResponsesApi } from '../domain/image/modelCatalog'
 import { useStore, reuseConfig, editOutputs, removeTask, showCodexCliPrompt, getCodexCliPromptKey } from '../store'
+import { markGalleryTaskViewed } from '../store'
+import { useVisibleTasks } from '../hooks/usePrivacyMode'
 import { useDialogLayer } from '../hooks/useDialogLayer'
 import { useTooltip } from '../hooks/useTooltip'
 import { ActualValueBadge } from '../lib/paramDisplay'
@@ -22,7 +24,7 @@ import TaskRawModals from './detail/TaskRawModals'
 import { useTaskImages } from './detail/useTaskImages'
 
 export default function DetailModal() {
-  const tasks = useStore((s) => s.tasks)
+  const tasks = useVisibleTasks()
   const detailTaskId = useStore((s) => s.detailTaskId)
   const setDetailTaskId = useStore((s) => s.setDetailTaskId)
   const lightboxOpen = useStore((s) => Boolean(s.lightboxImageId))
@@ -52,6 +54,23 @@ export default function DetailModal() {
   const currentOutputSlot = outputSlots[imageIndex]
   const currentOutputImageId = currentOutputSlot?.imageId || ''
   const images = useTaskImages(task, currentOutputImageId)
+  const navigationTasks = useMemo(() => [...tasks].sort((a, b) => b.createdAt - a.createdAt), [tasks])
+
+  useEffect(() => {
+    if (!task) return
+    markGalleryTaskViewed(task)
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!['ArrowLeft', 'ArrowRight'].includes(event.key) || event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+      if (useStore.getState().lightboxImageId || event.target instanceof HTMLElement && event.target.closest('input, textarea, select, [contenteditable="true"]')) return
+      const index = navigationTasks.findIndex((item) => item.id === task.id)
+      const next = navigationTasks[index + (event.key === 'ArrowLeft' ? -1 : 1)]
+      if (!next) return
+      event.preventDefault()
+      setDetailTaskId(next.id)
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [task, navigationTasks, setDetailTaskId])
 
   // 大图灯箱在 #app-layer 内，打开灯箱时暂退弹窗层避免遮挡和 inert 锁定
   const hasDialogRoot = typeof document !== 'undefined' && Boolean(document.getElementById('app-dialogs'))
@@ -279,7 +298,7 @@ export default function DetailModal() {
                             className={`relative w-16 h-16 rounded-lg overflow-hidden border cursor-pointer hover:opacity-80 transition ${
                               isMaskTarget || commentCount > 0 || markupImageId ? 'border-blue-500 border-2 shadow-sm' : 'border-line'
                             }`}
-                            onClick={() => setLightboxImageId(imgId, allInputImageIds, task.prompt, inputMarkupIds, { type: 'history', maskTargetImageId: images.maskTargetId, maskImageId: task.maskImageId })}
+                            onClick={() => setLightboxImageId(imgId, allInputImageIds, task.prompt, inputMarkupIds, { type: 'history', maskTargetImageId: images.maskTargetId, maskImageId: task.maskImageId }, idx)}
                           >
                             {displaySrc && (
                               <img

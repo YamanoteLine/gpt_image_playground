@@ -365,7 +365,7 @@ export default function ReferenceImageStrip({
           }`}
           onClick={() => {
             if (suppressImageClickRef.current) return
-            setLightboxImageId(img.id, inputImages.map((i) => i.id), prompt, Object.fromEntries(inputImages.map((i) => [i.id, i.markupImageId])), { type: 'input' })
+            setLightboxImageId(img.id, inputImages.map((i) => i.id), prompt, Object.fromEntries(inputImages.map((i) => [i.id, i.markupImageId])), { type: 'input' }, idx)
           }}
         >
           {displaySrc && (
@@ -392,7 +392,7 @@ export default function ReferenceImageStrip({
             onClick={(e) => {
               e.stopPropagation()
               if (suppressImageClickRef.current) return
-              setLightboxImageId(img.id, inputImages.map((i) => i.id), prompt, Object.fromEntries(inputImages.map((i) => [i.id, i.markupImageId])), { type: 'input' })
+              setLightboxImageId(img.id, inputImages.map((i) => i.id), prompt, Object.fromEntries(inputImages.map((i) => [i.id, i.markupImageId])), { type: 'input' }, idx)
             }}
             aria-label="查看参考图"
           >

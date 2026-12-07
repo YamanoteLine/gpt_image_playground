@@ -77,6 +77,44 @@ describe('任务详情参数', () => {
     expect(renderToStaticMarkup(<DetailModal />)).not.toContain('生成图像：')
   })
 
+  it('使用方向键按画廊时间顺序切换详情，并在编辑框聚焦时保留输入行为', async () => {
+    const newer: TaskRecord = {
+      id: 'newer', prompt: 'newer', params: DEFAULT_PARAMS, inputImageIds: [], outputImages: [],
+      status: 'done', error: null, createdAt: 20, finishedAt: 21, elapsed: 1,
+    }
+    const older: TaskRecord = {
+      id: 'older', prompt: 'older', params: DEFAULT_PARAMS, inputImageIds: [], outputImages: [],
+      status: 'done', error: null, createdAt: 10, finishedAt: 11, elapsed: 1,
+    }
+    useStore.setState({ tasks: [older, newer], detailTaskId: newer.id, filterStatus: 'all', searchQuery: '' })
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    const el = document.createElement('div')
+    const root = createRoot(el)
+    onTestFinished(async () => {
+      await act(async () => root.unmount())
+      vi.unstubAllGlobals()
+    })
+
+    await act(async () => root.render(<DetailModal />))
+    await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })))
+    expect(useStore.getState().detailTaskId).toBe(older.id)
+    await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })))
+    expect(useStore.getState().detailTaskId).toBe(newer.id)
+
+    const input = document.createElement('input')
+    el.append(input)
+    input.focus()
+    await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })))
+    expect(useStore.getState().detailTaskId).toBe(newer.id)
+  })
+
+  it('在任务卡上同时显示当前失败与先前自动重试失败次数', () => {
+    renderTask({ status: 'error', error: '接口失败', retryFailureCount: 3 })
+    const card = renderToStaticMarkup(<TaskCard task={useStore.getState().tasks[0]} onReuse={vi.fn()} onEditOutputs={vi.fn()} onDelete={vi.fn()} onClick={vi.fn()} enableSamePromptSearch />)
+    expect(card).toContain('aria-label="此前失败 4 次"')
+    expect(card).toContain('>4次</span>')
+  })
+
   it.each(['example', '生成图像：\nexample\n请使用 google:search 搜索相关信息。'])('附加提示词不导致原文被标记为 API 改写：%s', (revisedPrompt) => {
     renderTask({
       sourceMode: 'agent', apiProvider: 'google', apiModel: 'gemini-nano-banana-2.1',

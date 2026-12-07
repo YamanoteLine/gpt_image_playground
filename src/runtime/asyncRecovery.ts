@@ -160,7 +160,7 @@ async function recoverAsyncTask(taskId: string) {
       ...createTaskErrorPatch(task, error, Date.now()),
       ...getRawErrorPayload(err),
     })
-    showTaskFailureNotification(task)
+    if (!useStore.getState().autoRetryFailedTasks || isAgentTask(task)) showTaskFailureNotification(task)
     if (isAgentTask(task)) void continueAgentRound?.(taskId)
   } finally {
     if (taskRequestControllers.get(taskId) === controller) {

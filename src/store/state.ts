@@ -288,14 +288,17 @@ export interface AppState {
   // 界面
   detailTaskId: string | null
   setDetailTaskId: (id: string | null) => void
+  samePromptWindowPrompt: string | null
+  setSamePromptWindowPrompt: (prompt: string | null) => void
   lightboxImageId: string | null
   lightboxImageList: string[]
+  lightboxImageIndex: number
   /** 预览参考图时对应的提示词，按图片在列表中的位置取其评论；为空时不显示评论 */
   lightboxCommentPrompt: string | null
   /** 预览参考图时各图片对应的 markup 标注层 image store id；同一参考图在不同任务中的标注不同，需随预览传入 */
   lightboxMarkupIds: Record<string, string | undefined>
   lightboxContext: LightboxContext | null
-  setLightboxImageId: (id: string | null, list?: string[], commentPrompt?: string | null, markupIds?: Record<string, string | undefined>, context?: LightboxContext | null) => void
+  setLightboxImageId: (id: string | null, list?: string[], commentPrompt?: string | null, markupIds?: Record<string, string | undefined>, context?: LightboxContext | null, index?: number) => void
   /** 画板；baseImageSrc 为画布底图，replaceImageId 为完成后要替换的参考图 */
   sketchBoard: SketchBoardRequest | null
   setSketchBoard: (board: SketchBoardRequest | null) => void
@@ -305,6 +308,9 @@ export interface AppState {
   supportPromptOpen: boolean
   supportPromptDismissed: boolean
   supportPromptSkippedForImportedData: boolean
+  galleryViewedBaselineAt: number | null
+  autoRetryFailedTasks: boolean
+  setAutoRetryFailedTasks: (enabled: boolean) => void
   /** 通过链接添加的参考图 id 到原链接，供只接受链接参考图的自定义服务商使用 */
   imageSourceUrls: Record<string, string>
   setSupportPromptOpen: (v: boolean) => void
@@ -329,6 +335,8 @@ export interface AppState {
     confirmText?: string
     cancelText?: string
     showCancel?: boolean
+    /** 删除确认框可由 Delete 键确认。 */
+    confirmOnDeleteKey?: boolean
     buttons?: Array<{
       label: string
       tone?: 'primary' | 'secondary' | 'danger' | 'warning'
@@ -904,16 +912,27 @@ export const useStore = create<AppState>()(
         if (detailTaskId) dismissAllTooltips()
         set({ detailTaskId })
       },
+      samePromptWindowPrompt: null,
+      setSamePromptWindowPrompt: (samePromptWindowPrompt) => set({ samePromptWindowPrompt }),
       lightboxImageId: null,
       lightboxImageList: [],
+      lightboxImageIndex: 0,
       lightboxCommentPrompt: null,
       lightboxMarkupIds: {},
       lightboxContext: null,
-      setLightboxImageId: (lightboxImageId, list, commentPrompt = null, markupIds = {}, context = null) => {
+      setLightboxImageId: (lightboxImageId, list, commentPrompt = null, markupIds = {}, context = null, index) => {
         if (lightboxImageId) dismissAllTooltips()
+        const lightboxImageList = list ?? (lightboxImageId ? [lightboxImageId] : [])
+        const inferredIndex = lightboxImageId ? lightboxImageList.indexOf(lightboxImageId) : -1
+        const lightboxImageIndex = lightboxImageId
+          ? typeof index === 'number' && Number.isFinite(index)
+            ? Math.max(0, Math.min(lightboxImageList.length - 1, Math.floor(index)))
+            : Math.max(0, inferredIndex)
+          : 0
         set({
           lightboxImageId,
-          lightboxImageList: list ?? (lightboxImageId ? [lightboxImageId] : []),
+          lightboxImageList,
+          lightboxImageIndex,
           lightboxCommentPrompt: lightboxImageId ? commentPrompt : null,
           lightboxMarkupIds: lightboxImageId ? markupIds : {},
           lightboxContext: lightboxImageId ? context : null,
@@ -937,6 +956,9 @@ export const useStore = create<AppState>()(
       supportPromptOpen: false,
       supportPromptDismissed: false,
       supportPromptSkippedForImportedData: false,
+      galleryViewedBaselineAt: null,
+      autoRetryFailedTasks: false,
+      setAutoRetryFailedTasks: (autoRetryFailedTasks) => set({ autoRetryFailedTasks }),
       imageSourceUrls: {},
       setSupportPromptOpen: (supportPromptOpen) => set({ supportPromptOpen }),
       dismissSupportPrompt: () => set({ supportPromptOpen: false, supportPromptDismissed: true }),
@@ -1011,8 +1033,10 @@ export const useStore = create<AppState>()(
             settingsModalEpoch: state.settingsModalEpoch + 1,
           }),
           detailTaskId: null,
+          samePromptWindowPrompt: null,
           lightboxImageId: null,
           lightboxImageList: [],
+          lightboxImageIndex: 0,
           lightboxCommentPrompt: null,
           lightboxMarkupIds: {},
           lightboxContext: null,

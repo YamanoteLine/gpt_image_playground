@@ -38,6 +38,9 @@ export interface PersistedAppState {
   supportPromptOpen: boolean
   supportPromptSkippedForImportedData: boolean
   imageSourceUrls: Record<string, string>
+  /** 首次启动时间戳；之前已完成的画廊任务默认视为已查看。 */
+  galleryViewedBaselineAt?: number | null
+  autoRetryFailedTasks?: boolean
 }
 
 type PersistedStateSource = Omit<PersistedAppState, 'prompt' | 'inputImages' | 'agentConversations'> & {
@@ -57,6 +60,7 @@ type PersistedStateFallback = Pick<
 
 export type NormalizedPersistedAppState = PersistedAppState & {
   syncConfig: SyncConfig
+  galleryViewedBaselineAt: number | null
   previousPresetConfig: PresetConfig | null
   dismissedPresetProfileIds: string[]
   dismissedPresetProviderIds: string[]
@@ -115,6 +119,8 @@ export function createPersistedState(state: PersistedStateSource, includeLegacyA
     supportPromptOpen: state.supportPromptOpen,
     supportPromptSkippedForImportedData: state.supportPromptSkippedForImportedData,
     imageSourceUrls: state.imageSourceUrls,
+    galleryViewedBaselineAt: state.galleryViewedBaselineAt ?? null,
+    autoRetryFailedTasks: state.autoRetryFailedTasks ?? false,
   }
 }
 
@@ -225,6 +231,10 @@ export function normalizePersistedState(
       imageSourceUrls: isPlainRecord(persistedState.imageSourceUrls)
         ? Object.fromEntries(Object.entries(persistedState.imageSourceUrls).filter((entry): entry is [string, string] => isHttpUrl(entry[1])))
         : {},
+      galleryViewedBaselineAt: typeof persistedState.galleryViewedBaselineAt === 'number' && Number.isFinite(persistedState.galleryViewedBaselineAt)
+        ? persistedState.galleryViewedBaselineAt
+        : null,
+      autoRetryFailedTasks: persistedState.autoRetryFailedTasks === true,
       prompt: activeDraft?.prompt ?? '',
       inputImages: activeDraft?.inputImages ?? [],
       maskDraft: activeDraft?.maskDraft ?? null,

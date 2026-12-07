@@ -1096,8 +1096,58 @@ describe('task failure notification', () => {
     await submitTask()
     await vi.waitFor(() => expect(useStore.getState().tasks[0]?.status).toBe('error'))
 
+    expect(useStore.getState().showToast).toHaveBeenCalledWith('接口报错', 'error')
+    expect(useStore.getState().detailTaskId).toBeNull()
     expect(showBrowserNotification).toHaveBeenCalledOnce()
     expect(showBrowserNotification).toHaveBeenCalledWith('图像生成失败', { body: '请回到应用查看详情。', tag: 'task-failure' })
+  })
+
+  it('automatically retries in place, preserving the original task identity and counting each failure', async () => {
+    const firstRequest = deferred<Awaited<ReturnType<typeof callImageApi>>>()
+    vi.mocked(callImageApi)
+      .mockImplementationOnce(() => firstRequest.promise)
+      .mockRejectedValueOnce(new Error('自动重试仍失败'))
+      .mockResolvedValueOnce({ images: [], actualParams: {}, actualParamsList: [], revisedPrompts: [] })
+    useStore.setState({ autoRetryFailedTasks: true })
+
+    await submitTask()
+    await vi.waitFor(() => expect(callImageApi).toHaveBeenCalledOnce())
+    const original = useStore.getState().tasks[0]
+    firstRequest.reject(new Error('首次失败'))
+    await vi.waitFor(() => expect(useStore.getState().tasks[0]?.status).toBe('done'))
+
+    const retried = useStore.getState().tasks[0]
+    expect(retried).toMatchObject({ id: original.id, createdAt: original.createdAt, status: 'done', retryFailureCount: 2 })
+    expect(retried.startedAt).toBeGreaterThanOrEqual(original.startedAt ?? original.createdAt)
+    expect(retried.autoRetryNoticeUntil).toBeGreaterThan(retried.startedAt ?? 0)
+    expect(callImageApi).toHaveBeenCalledTimes(3)
+    expect(vi.mocked(callImageApi).mock.calls.map(([request]) => request.prompt)).toEqual(['prompt', 'prompt', 'prompt'])
+    expect(vi.mocked(callImageApi).mock.calls[1][0].params).toEqual(vi.mocked(callImageApi).mock.calls[0][0].params)
+    expect(useStore.getState().showToast).not.toHaveBeenCalledWith('首次失败', 'error')
+    expect(useStore.getState().showToast).not.toHaveBeenCalledWith('自动重试仍失败', 'error')
+    expect(useStore.getState().detailTaskId).toBeNull()
+  })
+
+  it('keeps automatic retries inside a queued batch until its final outcome', async () => {
+    vi.mocked(callImageApi)
+      .mockRejectedValueOnce(new Error('首次失败'))
+      .mockRejectedValueOnce(new Error('重试仍失败'))
+      .mockResolvedValue({ images: [], actualParams: {}, actualParamsList: [], revisedPrompts: [] })
+    useStore.setState({
+      autoRetryFailedTasks: true,
+      settings: { ...useStore.getState().settings, showBatchPrompt: true, batchPromptEnabled: true, batchPromptMode: 'queue' },
+      prompt: 'first\n\n\nsecond',
+    })
+
+    await submitTask()
+
+    expect(callImageApi).toHaveBeenCalledTimes(4)
+    expect(vi.mocked(callImageApi).mock.calls.map(([request]) => request.prompt)).toEqual(['first', 'first', 'first', 'second'])
+    expect(useStore.getState().tasks.map((item) => item.status)).toEqual(['done', 'done'])
+    expect(useStore.getState().tasks.find((item) => item.prompt === 'first')?.retryFailureCount).toBe(2)
+    expect(useStore.getState().batchProgress).toBeNull()
+    expect(useStore.getState().showToast).not.toHaveBeenCalledWith('首次失败', 'error')
+    expect(useStore.getState().showToast).not.toHaveBeenCalledWith('重试仍失败', 'error')
   })
 
   it('does not notify a failure when the setting is off', async () => {

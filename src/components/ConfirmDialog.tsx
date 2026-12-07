@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useStore } from '../store'
 import { createPortal } from 'react-dom'
 import { useDialogLayer } from '../hooks/useDialogLayer'
@@ -49,6 +49,7 @@ export default function ConfirmDialog() {
   const [canConfirm, setCanConfirm] = useState(true)
   const [checkboxChecked, setCheckboxChecked] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
+  const confirmButtonRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
     const delay = confirmDialog?.minConfirmDelayMs ?? 0
@@ -64,6 +65,21 @@ export default function ConfirmDialog() {
 
   useEffect(() => {
     setCheckboxChecked(confirmDialog?.checkbox?.defaultChecked ?? false)
+  }, [confirmDialog])
+
+  useEffect(() => {
+    if (!confirmDialog) return
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Delete' || event.repeat || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+      if (!confirmDialog.confirmOnDeleteKey) return
+      event.preventDefault()
+      event.stopPropagation()
+      confirmButtonRef.current?.click()
+    }
+
+    document.addEventListener('keydown', handleKeyDown, true)
+    return () => document.removeEventListener('keydown', handleKeyDown, true)
   }, [confirmDialog])
 
   const handleClose = () => {
@@ -158,6 +174,7 @@ export default function ConfirmDialog() {
               </button>
             )}
             <button
+              ref={confirmButtonRef}
               onClick={() => {
                 if (!canConfirm || isSubmitting) return
                 if (!confirmDialog.awaitAction) {

@@ -12,7 +12,8 @@ import { copyTextToClipboard, getClipboardFailureMessage } from '../../lib/clipb
 import type { AgentWebSearchStatus } from '../../lib/agentWebSearch'
 import { getAgentAssistantBlocks, getAgentAssistantCopyContent, getRoundTaskSlots } from '../../lib/agentAssistantBlocks'
 import { createMaskPreviewDataUrl } from '../../lib/canvasImage'
-import { downloadImageEntriesAsZip, downloadImageIds, getDownloadErrorMessage, getImageZipEntries, notifyDownloadResult } from '../../lib/downloadImages'
+import { downloadImageEntriesAsZip, downloadImageIds, getDownloadErrorMessage, getImageZipEntries, getTaskOutputImageZipEntries, notifyDownloadResult } from '../../lib/downloadImages'
+import { getDownloadFileNameBase } from '../../lib/exportFileName'
 import { useTooltip } from '../../hooks/useTooltip'
 import TaskCard from '../TaskCard'
 import { CommentBadge } from '../CommentMarks'
@@ -235,9 +236,14 @@ export function AgentMessageItem({
     try {
       const fileNameBase = `agent-round-${round?.index ?? 0}`
       const settings = useStore.getState().settings
+      const taskEntries = getTaskOutputImageZipEntries(tasksForRound, settings)
+      const promptsById = new Map(taskEntries.map((entry) => [entry.imageId, entry.prompt] as const))
+      const entries = settings.downloadFileNameFormat === 'original'
+        ? getImageZipEntries(imageIds, fileNameBase, imageIds.map((id) => promptsById.get(id)))
+        : taskEntries
       const result = settings.zipDownloadRoutes.includes('agent-round-all')
-        ? await downloadImageEntriesAsZip(getImageZipEntries(imageIds, fileNameBase), fileNameBase)
-        : await downloadImageIds(imageIds, fileNameBase)
+        ? await downloadImageEntriesAsZip(entries, fileNameBase)
+        : await downloadImageIds(imageIds, getDownloadFileNameBase(settings, tasksForRound.length === 1 ? tasksForRound[0].prompt : undefined, fileNameBase), undefined, settings.downloadFileNameFormat === 'original' ? undefined : entries.map((entry) => entry.fileNameBase!), imageIds.map((id) => promptsById.get(id)))
       notifyDownloadResult(result, useStore.getState().showToast)
     } catch (err) {
       console.error(err)

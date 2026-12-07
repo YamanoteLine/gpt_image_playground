@@ -1,4 +1,5 @@
 import {
+  CURRENT_THUMBNAIL_MAX_SIZE,
   CURRENT_THUMBNAIL_VERSION,
   getImage,
   getImageDimensions,
@@ -18,10 +19,20 @@ type ImageThumbnail = {
   thumbnailVersion?: number
 }
 
+export interface ImageThumbnailLease {
+  src: string
+  width?: number
+  height?: number
+  release: () => void
+}
+
 type ImageDimensions = { width: number; height: number }
 
 const imageCache = new Map<string, string>()
+const imageCacheByteSizes = new Map<string, number>()
+const imagePending = new Map<string, Promise<string | undefined>>()
 const thumbnailCache = new Map<string, ImageThumbnail>()
+const thumbnailCacheByteSizes = new Map<string, number>()
 const thumbnailBackfillIds = new Map<string, 'visible' | 'background'>()
 const thumbnailBackfillRunningIds = new Map<string, { cancelled: boolean }>()
 const thumbnailSubscribers = new Map<string, Set<(thumbnail: ImageThumbnail) => void>>()
@@ -34,8 +45,26 @@ let thumbnailBackfillScheduled = false
 let thumbnailBackfillProcessing = false
 
 const MAX_IMAGE_CACHE_ENTRIES = 8
+const MAX_IMAGE_CACHE_BYTES = 32 * 1024 * 1024
 const MAX_THUMBNAIL_CACHE_ENTRIES = 200
+const MAX_THUMBNAIL_CACHE_BYTES = 32 * 1024 * 1024
+const UNKNOWN_THUMBNAIL_BYTES = CURRENT_THUMBNAIL_MAX_SIZE * CURRENT_THUMBNAIL_MAX_SIZE * 4
 const MAX_THUMBNAIL_BACKFILL_CONCURRENT = 4
+let imageCacheBytes = 0
+let thumbnailCacheBytes = 0
+
+function estimateThumbnailBytes(thumbnail: ImageThumbnail) {
+  const { width, height, src } = thumbnail
+  if (width && height && width > 0 && height > 0) {
+    const scale = Math.min(1, CURRENT_THUMBNAIL_MAX_SIZE / Math.max(width, height))
+    const decodedWidth = Math.max(1, Math.round(width * scale))
+    const decodedHeight = Math.max(1, Math.round(height * scale))
+    const decodedBytes = decodedWidth * decodedHeight * 4
+    // Legacy data URLs also occupy JS string storage in addition to decoded pixels.
+    return Math.max(decodedBytes, src.startsWith('data:') ? src.length * 2 : 0)
+  }
+  return src.startsWith('data:') ? Math.max(UNKNOWN_THUMBNAIL_BYTES, src.length * 2) : UNKNOWN_THUMBNAIL_BYTES
+}
 
 function releaseThumbnailSrc(id: string, src: string) {
   if (!src.startsWith('blob:')) return
@@ -52,13 +81,15 @@ function deleteCachedThumbnail(id: string) {
   const thumbnail = thumbnailCache.get(id)
   if (!thumbnail) return
   thumbnailCache.delete(id)
+  thumbnailCacheBytes -= thumbnailCacheByteSizes.get(id) ?? 0
+  thumbnailCacheByteSizes.delete(id)
   releaseThumbnailSrc(id, thumbnail.src)
 }
 
 /** 从最久未用的开始淘汰，跳过使用中的项，因此缓存可能暂时超过上限 */
 function trimThumbnailCache() {
   for (const id of thumbnailCache.keys()) {
-    if (thumbnailCache.size <= MAX_THUMBNAIL_CACHE_ENTRIES) return
+    if (thumbnailCache.size <= MAX_THUMBNAIL_CACHE_ENTRIES && thumbnailCacheBytes <= MAX_THUMBNAIL_CACHE_BYTES) return
     if (!thumbnailUsers.has(id)) deleteCachedThumbnail(id)
   }
 }
@@ -73,17 +104,22 @@ export function getCachedImage(id: string): string | undefined {
 }
 
 export function cacheImage(id: string, dataUrl: string) {
-  imageCache.delete(id)
+  deleteCachedImage(id)
   imageCache.set(id, dataUrl)
-  while (imageCache.size > MAX_IMAGE_CACHE_ENTRIES) {
+  const estimatedBytes = dataUrl.length * 2
+  imageCacheByteSizes.set(id, estimatedBytes)
+  imageCacheBytes += estimatedBytes
+  while (imageCache.size > MAX_IMAGE_CACHE_ENTRIES || imageCacheBytes > MAX_IMAGE_CACHE_BYTES) {
     const oldestKey = imageCache.keys().next().value
     if (oldestKey == null) break
-    imageCache.delete(oldestKey)
+    deleteCachedImage(oldestKey)
   }
 }
 
 export function deleteCachedImage(id: string) {
-  imageCache.delete(id)
+  if (!imageCache.delete(id)) return
+  imageCacheBytes -= imageCacheByteSizes.get(id) ?? 0
+  imageCacheByteSizes.delete(id)
 }
 
 function getCachedThumbnail(id: string) {
@@ -100,14 +136,22 @@ function getCachedThumbnail(id: string) {
 export function cacheThumbnail(id: string, thumbnail: ImageThumbnail) {
   if (thumbnail.thumbnailVersion !== CURRENT_THUMBNAIL_VERSION) return
   const old = thumbnailCache.get(id)
+  if (old) {
+    thumbnailCacheBytes -= thumbnailCacheByteSizes.get(id) ?? 0
+    thumbnailCacheByteSizes.delete(id)
+  }
   thumbnailCache.delete(id)
   thumbnailCache.set(id, thumbnail)
+  const estimatedBytes = estimateThumbnailBytes(thumbnail)
+  thumbnailCacheByteSizes.set(id, estimatedBytes)
+  thumbnailCacheBytes += estimatedBytes
   if (old && old.src !== thumbnail.src) releaseThumbnailSrc(id, old.src)
   trimThumbnailCache()
 }
 
 export function deleteImageCacheEntry(id: string) {
-  imageCache.delete(id)
+  deleteCachedImage(id)
+  imagePending.delete(id)
   deleteCachedThumbnail(id)
   thumbnailBackfillIds.delete(id)
   const running = thumbnailBackfillRunningIds.get(id)
@@ -119,7 +163,12 @@ export function deleteImageCacheEntry(id: string) {
 
 export function clearImageCaches() {
   imageCache.clear()
+  imageCacheByteSizes.clear()
+  imageCacheBytes = 0
+  imagePending.clear()
   for (const id of [...thumbnailCache.keys()]) deleteCachedThumbnail(id)
+  thumbnailCacheByteSizes.clear()
+  thumbnailCacheBytes = 0
   thumbnailBackfillIds.clear()
   for (const running of thumbnailBackfillRunningIds.values()) running.cancelled = true
   for (const waiters of dimensionsWaiters.values()) waiters.forEach((resolve) => resolve(undefined))
@@ -129,24 +178,32 @@ export function clearImageCaches() {
 export async function ensureImageCached(id: string): Promise<string | undefined> {
   const cached = getCachedImage(id)
   if (cached) return cached
-  const rec = await getImage(id)
-  if (rec) {
-    cacheImage(id, rec.dataUrl)
+  const pending = imagePending.get(id)
+  if (pending) return pending
+
+  const request = getImage(id).then((rec) => {
+    if (!rec) return undefined
+    // A deletion/clear may have invalidated this read while it was in flight.
+    if (imagePending.get(id) === request) cacheImage(id, rec.dataUrl)
     return rec.dataUrl
-  }
-  return undefined
+  }).finally(() => {
+    if (imagePending.get(id) === request) imagePending.delete(id)
+  })
+  imagePending.set(id, request)
+  return request
 }
 
-export async function ensureImageThumbnailCached(id: string): Promise<ImageThumbnail | undefined> {
+export async function ensureImageThumbnailCached(id: string, options: { scheduleBackfill?: boolean } = {}): Promise<ImageThumbnail | undefined> {
+  const scheduleBackfill = options.scheduleBackfill !== false
   const cached = getCachedThumbnail(id)
   if (cached) {
-    if (!hasImageDimensions(cached)) scheduleThumbnailBackfill([id], 'visible')
+    if (scheduleBackfill && !hasImageDimensions(cached)) scheduleThumbnailBackfill([id], 'visible')
     return cached
   }
 
   const thumbnail = isTauri ? await readTauriThumbnail(id) : await getThumbnailSource(id, CURRENT_THUMBNAIL_VERSION)
   if (!thumbnail) {
-    scheduleThumbnailBackfill([id], 'visible')
+    if (scheduleBackfill) scheduleThumbnailBackfill([id], 'visible')
     return undefined
   }
 
@@ -157,8 +214,40 @@ export async function ensureImageThumbnailCached(id: string): Promise<ImageThumb
     return raced
   }
   cacheThumbnail(id, thumbnail)
-  if (!hasImageDimensions(thumbnail)) scheduleThumbnailBackfill([id], 'visible')
+  if (scheduleBackfill && !hasImageDimensions(thumbnail)) scheduleThumbnailBackfill([id], 'visible')
   return thumbnail
+}
+
+/** 短期界面直接读取缩略图，不写入共享缓存，也不触发补全；使用结束后释放临时 Blob URL。 */
+export async function loadTemporaryImageThumbnail(id: string): Promise<ImageThumbnailLease | undefined> {
+  const toLease = (thumbnail: ImageThumbnail): ImageThumbnailLease => {
+    const releaseCacheEntry = subscribeImageThumbnail(id, () => {})
+    return { src: thumbnail.src, width: thumbnail.width, height: thumbnail.height, release: releaseCacheEntry }
+  }
+
+  const cached = getCachedThumbnail(id)
+  if (cached) return toLease(cached)
+
+  const thumbnail = isTauri ? await readTauriThumbnail(id) : await getThumbnailSource(id, CURRENT_THUMBNAIL_VERSION)
+  if (!thumbnail) return undefined
+
+  const raced = getCachedThumbnail(id)
+  if (raced) {
+    if (raced.src !== thumbnail.src && thumbnail.src.startsWith('blob:')) URL.revokeObjectURL(thumbnail.src)
+    return toLease(raced)
+  }
+
+  let released = false
+  return {
+    src: thumbnail.src,
+    width: thumbnail.width,
+    height: thumbnail.height,
+    release: () => {
+      if (released) return
+      released = true
+      if (thumbnail.src.startsWith('blob:')) URL.revokeObjectURL(thumbnail.src)
+    },
+  }
 }
 
 /** 元数据读取无需排队；原图解码与缩略图重建共用补全队列。 */

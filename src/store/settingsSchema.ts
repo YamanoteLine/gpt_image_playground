@@ -162,6 +162,7 @@ export function normalizeSettings(input: Partial<AppSettings> | unknown): AppSet
   const agentImageProfileId = typeof record.agentImageProfileId === 'string' && profiles.some((p) => p.id === record.agentImageProfileId)
     ? record.agentImageProfileId
     : active.id
+  const downloadFileNameFormat = record.downloadFileNameFormat
 
   return {
     baseUrl: active.baseUrl,
@@ -200,6 +201,13 @@ export function normalizeSettings(input: Partial<AppSettings> | unknown): AppSet
     batchPromptConcurrency: normalizeBatchPromptConcurrency(record.batchPromptConcurrency),
     referenceImageEditAction: normalizeReferenceImageEditAction(record.referenceImageEditAction),
     zipDownloadRoutes: normalizeZipDownloadRoutes(record.zipDownloadRoutes),
+    downloadFileNameFormat: downloadFileNameFormat === 'prefix-timestamp'
+      || downloadFileNameFormat === 'timestamp-suffix'
+      || downloadFileNameFormat === 'prompt-timestamp'
+      || downloadFileNameFormat === 'timestamp-prompt'
+      ? downloadFileNameFormat
+      : 'original',
+    downloadFileNameText: typeof record.downloadFileNameText === 'string' ? record.downloadFileNameText : '',
     saveLocationMode: record.saveLocationMode === 'default' ? 'default' : 'ask',
     agentScrollToBottomAfterSubmit: typeof record.agentScrollToBottomAfterSubmit === 'boolean' ? record.agentScrollToBottomAfterSubmit : true,
     agentMaxToolRounds: normalizeAgentMaxToolRounds(record.agentMaxToolRounds),

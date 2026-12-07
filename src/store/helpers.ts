@@ -11,7 +11,7 @@ import { normalizeFavoritePatch } from '../lib/favoriteState'
 import type { CallApiResult } from '../providers/imagePipeline'
 import type { AgentApiResultImage } from '../lib/agentApi'
 import { removeKeyedBackgroundFromDataUrl } from '../lib/transparentImage'
-import { getGalleryResultFields, deriveAgentImageActualParams, getGeneratedImageCount, getTaskLifecycle } from '../lib/taskState'
+import { getGalleryResultFields, deriveAgentImageActualParams, normalizeTaskAsyncJob, getGeneratedImageCount, getTaskLifecycle, isGalleryTask } from '../lib/taskState'
 import { getReferencedImageIds } from '../lib/imageReferences'
 import { FetchConnectError, isTauri } from '../lib/platform'
 import { isPrivacyHiddenTask } from '../lib/privacyMode'
@@ -20,6 +20,18 @@ import {
   countSuccessfulOutputImages, isAgentTask, SUPPORT_PROMPT_IMAGE_THRESHOLD, useStore, type AppState,
 } from './state'
 import { putTask } from './persistence'
+import { notifyGalleryTaskViewed } from '../lib/galleryTaskViewed'
+
+let finalGalleryTaskFailureHandler: ((taskId: string) => void) | null = null
+
+export function setFinalGalleryTaskFailureHandler(handler: ((taskId: string) => void) | null) {
+  finalGalleryTaskFailureHandler = handler
+}
+
+export function scheduleAutomaticGalleryTaskRetry(taskId: string) {
+  const task = useStore.getState().tasks.find((item) => item.id === taskId)
+  if (task && isGalleryTask(task)) finalGalleryTaskFailureHandler?.(taskId)
+}
 
 const TIMEOUT_STREAMING_HINT = '也可尝试打开「流式传输」，并提高「请求中间步骤图像数」来维持连接。'
 const TIMEOUT_PARTIAL_IMAGES_ZERO_HINT = '官方流式接口不发送心跳，当前「请求中间步骤图像数」为 0，连接可能因无数据传输而断开。建议提高到 2 或 3。'
@@ -296,13 +308,32 @@ export async function persistTaskStreamPartialImage(taskId: string, dataUrl: str
 
 export function updateTaskInStore(taskId: string, patch: Partial<TaskRecord>) {
   const { tasks, setTasks, defaultFavoriteCollectionId } = useStore.getState()
-  const updated = tasks.map((t) =>
-    t.id === taskId ? { ...t, ...normalizeFavoritePatch(t, patch, defaultFavoriteCollectionId) } : t,
-  )
-  const task = updated.find((t) => t.id === taskId)
+  let previousTask: TaskRecord | undefined
+  let task: TaskRecord | undefined
+  const updated = tasks.map((t) => {
+    if (t.id !== taskId) return t
+    previousTask = t
+    const newlyCompleted = t.status !== 'done' && patch.status === 'done' && isGalleryTask(t) && t.galleryViewed === undefined
+    const next = normalizeTaskAsyncJob({ ...t, ...normalizeFavoritePatch(t, patch, defaultFavoriteCollectionId), ...(newlyCompleted ? { galleryViewed: false } : {}) })
+    task = next
+    return next
+  })
+  if (task && task.status === 'error' && task.finishedAt !== null && !task.asyncJob?.recoverable
+    && (previousTask?.status === 'running' || (previousTask?.status === 'error' && previousTask.finishedAt === null))
+    && isGalleryTask(task)) {
+    scheduleAutomaticGalleryTaskRetry(task.id)
+  }
   setTasks(updated)
   maybeOpenSupportPrompt(tasks, updated, taskId)
   if (task) putTask(task)
+}
+
+/** 单独持久化已查看标记，避免详情打开导致整张虚拟画廊重新计算。 */
+export function markGalleryTaskViewed(task: TaskRecord) {
+  if (!isGalleryTask(task) || task.galleryViewed) return
+  task.galleryViewed = true
+  notifyGalleryTaskViewed(task.id)
+  void putTask(task)
 }
 
 export async function storeGalleryResult(task: TaskRecord, profile: ApiProfile, result: CallApiResult) {

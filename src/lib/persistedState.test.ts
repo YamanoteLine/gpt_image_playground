@@ -60,6 +60,18 @@ function fallback() {
 }
 
 describe('persisted state codec', () => {
+  it('persists the one-time gallery viewed baseline while treating old data as uninitialized', () => {
+    const original = { ...source(), galleryViewedBaselineAt: 123, autoRetryFailedTasks: true }
+    const persisted = createPersistedState(original)
+
+    expect(persisted.galleryViewedBaselineAt).toBe(123)
+    expect(persisted.autoRetryFailedTasks).toBe(true)
+    expect(normalizePersistedState(persisted, fallback())?.state.galleryViewedBaselineAt).toBe(123)
+    expect(normalizePersistedState(persisted, fallback())?.state.autoRetryFailedTasks).toBe(true)
+    expect(normalizePersistedState({ settings: {} }, fallback())?.state.galleryViewedBaselineAt).toBe(null)
+    expect(normalizePersistedState({ settings: {} }, fallback())?.state.autoRetryFailedTasks).toBe(false)
+  })
+
   it.each([undefined, 'custom-image-model', '', '   '])('restores profile and legacy top-level tool model %s without autofilling', (imageGenerationModel) => {
     const profile = { apiMode: 'responses', model: 'legacy-text-model', ...(imageGenerationModel === undefined ? {} : { imageGenerationModel }) }
     for (const settings of [profile, { profiles: [profile] }]) {

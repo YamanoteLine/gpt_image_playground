@@ -15,7 +15,7 @@ import { TooltipButton } from './TooltipButton'
 import HelpModal from './HelpModal'
 import HistoryModal from './HistoryModal'
 import { useFavoriteCollectionTitle } from './FavoriteCollections'
-import { CloudSyncIcon, DesktopDownloadIcon, EditIcon, HelpCircleIcon, HistoryIcon, InstallIcon, SettingsIcon } from './icons'
+import { CloudSyncIcon, DesktopDownloadIcon, EditIcon, HelpCircleIcon, HistoryIcon, ImageMetadataIcon, InstallIcon, RefreshIcon, SettingsIcon } from './icons'
 
 type BeforeInstallPromptEvent = Event & {
   prompt: () => Promise<void>
@@ -31,11 +31,13 @@ function isInstalledPwa() {
   return window.matchMedia('(display-mode: standalone)').matches || nav.standalone === true
 }
 
-export default function Header() {
+export default function Header({ metadataViewerOpen, onToggleMetadataViewer }: { metadataViewerOpen: boolean; onToggleMetadataViewer: () => void }) {
   const appMode = useStore((s) => s.appMode)
   const setAppMode = useStore((s) => s.setAppMode)
   const setShowSettings = useStore((s) => s.setShowSettings)
   const setConfirmDialog = useStore((s) => s.setConfirmDialog)
+  const autoRetryFailedTasks = useStore((s) => s.autoRetryFailedTasks)
+  const setAutoRetryFailedTasks = useStore((s) => s.setAutoRetryFailedTasks)
   const syncConfig = useStore((s) => s.syncConfig)
   const syncing = useSyncStatus((s) => s.syncing)
   const agentMobileHeaderVisible = useStore((s) => s.agentMobileHeaderVisible)
@@ -292,6 +294,24 @@ export default function Header() {
             </button>
           </div>
           <div className="flex items-center gap-1 shrink-0">
+            {appMode === 'gallery' && (
+              <TooltipButton
+                tooltip={`自动重试${autoRetryFailedTasks ? '已开启' : '已关闭'}`}
+                ariaLabel={`自动重试${autoRetryFailedTasks ? '已开启' : '已关闭'}`}
+                onClick={() => setAutoRetryFailedTasks(!autoRetryFailedTasks)}
+                className={`p-2 rounded-lg transition-colors ${autoRetryFailedTasks ? 'bg-tint-blue text-tone-blue' : 'hover:bg-fill'}`}
+              >
+                <RefreshIcon className="w-5 h-5" />
+              </TooltipButton>
+            )}
+            <TooltipButton
+              tooltip={metadataViewerOpen ? '返回工作区' : '元数据查看器'}
+              ariaLabel={metadataViewerOpen ? '返回工作区' : '元数据查看器'}
+              onClick={onToggleMetadataViewer}
+              className={`p-2 rounded-lg transition-colors ${metadataViewerOpen ? 'bg-tint-blue text-tone-blue' : 'hover:bg-fill'}`}
+            >
+              <ImageMetadataIcon className="w-5 h-5" />
+            </TooltipButton>
             {/* 有对应平台客户端下载入口时优先展示客户端，其余网页环境再显示 PWA 安装入口 */}
             {!isTauri && !isPwaInstalled && !SHOW_CLIENT_DOWNLOAD && (
               <TooltipButton
@@ -376,7 +396,7 @@ export default function Header() {
           </div>
         </div>
       </header>
-      
+
       {/* Agent 模式下顶栏上推隐藏时的提示；停在 --safe-area-top 下方，客户端不被标题栏挡住 */}
       <div className={`fixed top-0 left-0 right-0 pr-[var(--page-scrollbar-width)] z-30 flex justify-center pointer-events-none transition-all duration-300 ease-in-out sm:hidden ${appMode === 'agent' && hintVisible && !agentMobileHeaderVisible ? 'translate-y-[var(--safe-area-top)] opacity-100' : '-translate-y-full opacity-0'}`}>
         <div className="bg-scrim-strong backdrop-blur-sm text-white text-xs px-3 py-1.5 rounded-b-xl shadow-lg">

@@ -1,10 +1,10 @@
-import { useRef } from 'react'
+import { useRef, useState } from 'react'
 import type { AppSettings } from '../../types'
 import { hasActiveDataOperations } from '../../lib/dataOperations'
 import { useSettingsDataTransfer } from '../../lib/dataProgress'
 import { isTauri } from '../../lib/platform'
 import { isPresetConfigOnlyEnabled } from '../../lib/presetConfig'
-import { clearData, exportData, importData, useStore } from '../../store'
+import { clearData, exportData, exportTaskArchive, importData, useStore } from '../../store'
 import { Checkbox } from '../Checkbox'
 import { ExportIcon, ImportIcon, SpinnerIcon, TrashIcon } from '../icons'
 import {
@@ -32,6 +32,7 @@ interface DataSettingsTabProps {
 }
 
 export default function DataSettingsTab({ draft, options, onOptionsChange, onReloadSettings }: DataSettingsTabProps) {
+  const [exportingArchive, setExportingArchive] = useState(false)
   const setConfirmDialog = useStore((s) => s.setConfirmDialog)
   const showToast = useStore((s) => s.showToast)
   const syncEnabled = useStore((s) => s.syncConfig.enabled)
@@ -39,6 +40,7 @@ export default function DataSettingsTab({ draft, options, onOptionsChange, onRel
   const importInputRef = useRef<HTMLInputElement>(null)
   const dataTransferMode = useSettingsDataTransfer((s) => s.mode)
   const isExportingData = dataTransferMode === 'export'
+  const isExportingArchive = exportingArchive
   const isImportingData = dataTransferMode === 'import'
   const isDataBusy = dataTransferMode !== null
   const presetConfigOnly = isPresetConfigOnlyEnabled()
@@ -51,6 +53,12 @@ export default function DataSettingsTab({ draft, options, onOptionsChange, onRel
       return
     }
     await exportData({ exportConfig: options.exportConfig, exportTasks: options.exportTasks })
+  }
+
+  const handleExportArchive = async () => {
+    if (hasRunningOperations) { showToast('有任务正在进行，完成或停止后再导出', 'error'); return }
+    setExportingArchive(true)
+    try { await exportTaskArchive() } finally { setExportingArchive(false) }
   }
 
   const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -122,6 +130,14 @@ export default function DataSettingsTab({ draft, options, onOptionsChange, onRel
           ) : (
             '导出所选数据'
           )}
+        </button>
+      </div>
+
+      <div className={`${SETTING_CARD_CLASS} space-y-3`}>
+        <h4 className="text-sm font-bold text-fg">轻量任务档案</h4>
+        <p className="text-xs leading-relaxed text-fg-muted">离线浏览 HTML，包含完整提示词、参考图与压缩后的成品预览，不包含全尺寸成品。</p>
+        <button onClick={() => void handleExportArchive()} disabled={isDataBusy} className={SETTING_BLOCK_BUTTON_CLASS}>
+          {isExportingArchive ? <><SpinnerIcon className="w-4 h-4 animate-spin" />正在导出…</> : '导出轻量任务档案'}
         </button>
       </div>
 
