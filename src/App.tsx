@@ -35,7 +35,6 @@ import SketchBoardModal from './components/SketchBoardModal'
 import TitleBar from './components/TitleBar'
 import ImageContextMenu from './components/ImageContextMenu'
 import MetadataViewer from './components/MetadataViewer'
-import SupportPromptModal from './components/SupportPromptModal'
 import AnnouncementModal from './components/AnnouncementModal'
 import { preloadMarkdownRenderer } from './components/MarkdownRenderer'
 import { SKILL_LABEL } from './components/settings/SkillSettingsSection'
@@ -271,7 +270,6 @@ export default function App() {
       <UpdateModal />
       <DataProgressDialog />
       <ConfirmDialog />
-      <SupportPromptModal />
       {/* 等启动时的任务加载和预置配置导入完成，再按图片数量等条件筛选公告 */}
       <AnnouncementModal ready={startupImportDone} />
       <FavoriteCollectionPickerModal />

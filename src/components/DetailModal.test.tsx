@@ -108,6 +108,48 @@ describe('任务详情参数', () => {
     expect(useStore.getState().detailTaskId).toBe(newer.id)
   })
 
+  it('大图打开和关闭时保留任务详情弹层，避免闪出后方画廊', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    document.body.innerHTML = '<div id="app-layer"><div id="root"></div></div><div id="app-dialogs"></div><div id="confirm-dialogs"></div>'
+    const task: TaskRecord = {
+      id: 'detail-layer-task', prompt: 'example', params: DEFAULT_PARAMS,
+      inputImageIds: [], outputImages: [], status: 'done', error: null,
+      createdAt: 1, finishedAt: 2, elapsed: 1, sourceMode: 'agent',
+    }
+    useStore.setState({ tasks: [task], detailTaskId: task.id, lightboxImageId: null, filterStatus: 'all', searchQuery: '' })
+    const root = createRoot(document.getElementById('root')!)
+    onTestFinished(async () => {
+      await act(async () => root.unmount())
+      document.body.innerHTML = ''
+      useStore.setState({ detailTaskId: null, lightboxImageId: null, lightboxImageList: [], lightboxImageIndex: -1 })
+      vi.unstubAllGlobals()
+    })
+
+    await act(async () => root.render(<DetailModal />))
+    const detailBefore = document.querySelector('#app-dialogs .modal-shell')
+    expect(detailBefore).not.toBeNull()
+
+    await act(async () => {
+      useStore.getState().setLightboxImageId('preview-image', ['preview-image'])
+      root.render(<DetailModal />)
+    })
+    expect(document.querySelector('#app-dialogs .modal-shell')).toBe(detailBefore)
+
+    await act(async () => {
+      useStore.getState().setLightboxImageId(null)
+      root.render(<DetailModal />)
+    })
+    expect(document.querySelector('#app-dialogs .modal-shell')).toBe(detailBefore)
+  })
+
+  it('桌面任务详情使用固定高度，预览图加载不改变弹窗尺寸', () => {
+    renderTask({ outputImages: ['preview-image'] })
+    const html = renderToStaticMarkup(<DetailModal />)
+    expect(html).toContain('md:h-[90vh]')
+    expect(html).toContain('md:max-h-[800px]')
+    expect(html).toContain('md:h-full md:min-h-0')
+  })
+
   it('在任务卡上同时显示当前失败与先前自动重试失败次数', () => {
     renderTask({ status: 'error', error: '接口失败', retryFailureCount: 3 })
     const card = renderToStaticMarkup(<TaskCard task={useStore.getState().tasks[0]} onReuse={vi.fn()} onEditOutputs={vi.fn()} onDelete={vi.fn()} onClick={vi.fn()} enableSamePromptSearch />)

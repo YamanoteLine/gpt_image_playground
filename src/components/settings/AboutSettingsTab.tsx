@@ -3,7 +3,7 @@ import { checkForUpdates, setUpdateModalOpen, useReleaseUpdates } from '../../ho
 import { useTooltip } from '../../hooks/useTooltip'
 import { compareVersions, LICENSE_URL, MANUAL_CHECK_MIN_INTERVAL_MS } from '../../lib/releaseUpdates'
 import { useStore } from '../../store'
-import { ChevronRightIcon, ExternalLinkIcon, GithubIcon, HeartIcon, HistoryIcon, RefreshIcon } from '../icons'
+import { ChevronRightIcon, ExternalLinkIcon, GithubIcon, HistoryIcon, RefreshIcon } from '../icons'
 import ViewportTooltip from '../ViewportTooltip'
 
 interface AboutRowProps {
@@ -198,7 +198,7 @@ export default function AboutSettingsTab({ onOpenFontLicenses }: { onOpenFontLic
         />
       </AboutCard>
 
-      <AboutCard icon={<HeartIcon className="h-4 w-4" />} title="支持与反馈">
+      <AboutCard icon={<GithubIcon className="h-4 w-4" />} title="反馈">
         <AboutRow
           icon={(
             <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -207,12 +207,6 @@ export default function AboutSettingsTab({ onOpenFontLicenses }: { onOpenFontLic
           )}
           title="反馈问题"
           href="https://github.com/CookSleep/gpt_image_playground/issues"
-          right={EXTERNAL}
-        />
-        <AboutRow
-          icon={<HeartIcon className="h-4 w-4" />}
-          title="赞助作者"
-          href="https://www.ifdian.net/a/cooksleep"
           right={EXTERNAL}
         />
       </AboutCard>

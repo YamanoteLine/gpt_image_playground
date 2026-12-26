@@ -27,7 +27,6 @@ export default function DetailModal() {
   const tasks = useVisibleTasks()
   const detailTaskId = useStore((s) => s.detailTaskId)
   const setDetailTaskId = useStore((s) => s.setDetailTaskId)
-  const lightboxOpen = useStore((s) => Boolean(s.lightboxImageId))
   const setLightboxImageId = useStore((s) => s.setLightboxImageId)
   const setConfirmDialog = useStore((s) => s.setConfirmDialog)
   const showToast = useStore((s) => s.showToast)
@@ -72,9 +71,9 @@ export default function DetailModal() {
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [task, navigationTasks, setDetailTaskId])
 
-  // 大图灯箱在 #app-layer 内，打开灯箱时暂退弹窗层避免遮挡和 inert 锁定
+  // 详情与大图同时留在弹窗栈中：Lightbox 作为后加入的顶层覆盖详情，避免切换时暴露画廊。
   const hasDialogRoot = typeof document !== 'undefined' && Boolean(document.getElementById('app-dialogs'))
-  const layer = useDialogLayer(() => setDetailTaskId(null), 'app-dialogs', Boolean(task) && !lightboxOpen && hasDialogRoot)
+  const layer = useDialogLayer(() => setDetailTaskId(null), 'app-dialogs', Boolean(task) && hasDialogRoot)
 
   useEffect(() => {
     setImageIndex(0)
@@ -182,7 +181,7 @@ export default function DetailModal() {
     >
       <div className="modal-backdrop" />
       <div
-        className="relative modal-panel max-w-4xl w-full max-h-[90vh] overflow-hidden flex flex-col md:flex-row z-10 animate-modal-in"
+        className="relative modal-panel max-w-4xl w-full max-h-[90vh] overflow-hidden flex flex-col md:flex-row md:h-[90vh] md:max-h-[800px] z-10 animate-modal-in"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex h-14 items-center justify-end px-4 md:hidden">
@@ -211,7 +210,7 @@ export default function DetailModal() {
         />
 
         {/* 右侧：信息 */}
-        <div className="md:w-1/2 w-full p-5 overflow-y-auto overscroll-contain flex flex-col">
+        <div className="md:w-1/2 w-full min-h-0 p-5 overflow-y-auto overscroll-contain flex flex-col">
           <button
             onClick={() => setDetailTaskId(null)}
             className="modal-close absolute top-3 right-3 hidden z-10 md:block"

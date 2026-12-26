@@ -18,7 +18,7 @@ function getContext(): AnnouncementContext {
     os: detectOs(nav.userAgent, nav.userAgentData?.platform, nav.maxTouchPoints),
     language: nav.language,
     version: __APP_VERSION__,
-    // 与赞助提示同一口径，直接用已加载到内存的任务列表计算
+    // 直接使用已加载到内存的任务列表计算公告条件
     imageCount: countSuccessfulOutputImages(tasks),
     taskCount: tasks.filter((task) => !isAgentTask(task)).length,
     standalone: !isTauri && (window.matchMedia('(display-mode: standalone)').matches || nav.standalone === true),

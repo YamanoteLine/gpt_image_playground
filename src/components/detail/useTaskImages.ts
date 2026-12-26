@@ -58,35 +58,35 @@ export function useTaskImages(task: TaskRecord | null, currentOutputImageId: str
     return () => { cancelled = true }
   }, [currentOutputImageId])
 
-  // These maps are modal-local. Clear values belonging to the previous task
-  // so navigating through a long history does not retain every full-size
-  // data URL in React state after the shared LRU cache evicts it.
   useEffect(() => {
-    setImageRatios((current) => Object.keys(current).length ? {} : current)
-    setImageSizes((current) => Object.keys(current).length ? {} : current)
-  }, [task?.id])
-
-  useEffect(() => {
-    if (!currentOutputImageId) {
+    const outputImageIds = task?.outputImages ?? []
+    if (outputImageIds.length === 0) {
       setOutputPreviewSrcs({})
       return
     }
 
     let cancelled = false
-    const cached = getCachedImage(currentOutputImageId)
-    setOutputPreviewSrcs(cached ? { [currentOutputImageId]: cached } : {})
-    if (cached) return () => { cancelled = true }
+    const setOutputImage = (imageId: string, dataUrl: string) => {
+      if (!cancelled) setOutputPreviewSrcs((prev) => ({ ...prev, [imageId]: dataUrl }))
+    }
 
-    ensureImageCached(currentOutputImageId)
-      .then((dataUrl) => {
-        if (!cancelled && dataUrl) setOutputPreviewSrcs({ [currentOutputImageId]: dataUrl })
-      })
-      .catch(() => {})
+    for (const imageId of outputImageIds) {
+      const cached = getCachedImage(imageId)
+      if (cached) {
+        setOutputImage(imageId, cached)
+      } else {
+        ensureImageCached(imageId)
+          .then((dataUrl) => {
+            if (dataUrl) setOutputImage(imageId, dataUrl)
+          })
+          .catch(() => {})
+      }
+    }
 
     return () => {
       cancelled = true
     }
-  }, [task?.id, currentOutputImageId])
+  }, [task?.outputImages])
 
   useEffect(() => {
     let cancelled = false

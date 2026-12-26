@@ -42,7 +42,7 @@ import { throwIfAborted } from '../lib/serverSentEvents'
 import { refreshSyncStatusFromStorage, resetLocalSyncBaseline } from '../lib/syncStateStorage'
 import { useStore, endBatch, forgetImageSourceUrl, type AppState } from '../store/state'
 import { getPersistableTask, putTask, flushAgentConversations, initAgentConversationPersistence, persistMigratedProfileHistory } from '../store/persistence'
-import { deleteUnreferencedImageIds, showSupportPromptForExistingLocalData } from '../store/helpers'
+import { deleteUnreferencedImageIds } from '../store/helpers'
 import { applyTaskDomainState, sanitizeIncomingTask, SettingsConflictError, syncPresetVisibility, validateIncomingSettingsSafety } from './dataApply'
 import { clearTaskExecution } from './taskRunner'
 import { getAgentRoundControllerKey } from './agentHelpers'
@@ -174,7 +174,6 @@ export async function initStore(applyPresetSettings?: () => Promise<void>) {
   for (const result of results) {
     if (result.status === 'rejected') console.warn('启动时保存迁移数据失败', result.reason)
   }
-  showSupportPromptForExistingLocalData(tasks)
   const state = useStore.getState()
   const snapshot = state.privacyMode?.inputSnapshot
   const background = [
@@ -265,8 +264,6 @@ export async function clearData(
       useStore.setState({
         agentConversations: [],
         activeAgentConversationId: null,
-        supportPromptOpen: false,
-        supportPromptSkippedForImportedData: false,
         imageSourceUrls: {},
       })
       await flushAgentConversations(true)
@@ -280,7 +277,6 @@ export async function clearData(
         dismissedPresetProfileIds: [],
         dismissedPresetProviderIds: [],
         dismissedCodexCliPrompts: [],
-        supportPromptDismissed: false,
       })
       if (presetConfig) {
         useStore.setState({ settings: { ...DEFAULT_SETTINGS } })

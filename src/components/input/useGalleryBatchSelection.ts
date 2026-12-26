@@ -236,7 +236,7 @@ export function useGalleryBatchSelection() {
       if (target?.isContentEditable || target?.closest('input, textarea, select, [contenteditable="true"], [role="textbox"]')) return
       if (window.getSelection()?.isCollapsed === false) return
       const state = useStore.getState()
-      if (state.confirmDialog || state.showSettings || state.detailTaskId || state.lightboxImageId || state.maskEditorImageId || state.sketchBoard || state.privacyMode || state.supportPromptOpen) return
+      if (state.confirmDialog || state.showSettings || state.detailTaskId || state.lightboxImageId || state.maskEditorImageId || state.sketchBoard || state.privacyMode) return
       event.preventDefault()
       if (inCollectionOverview && selectedFavoriteCollectionIds.length) handleDeleteSelectedFavoriteCollections()
       else if (selectedTaskIds.length) handleDeleteSelected()

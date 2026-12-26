@@ -8,7 +8,6 @@ import { cleanStaleAgentInputDrafts, normalizeAgentInputDrafts, restoreAgentDraf
 import { getPresetProfile, getPresetProfileIds, getPresetProviderIds, isPresetConfigOnlyEnabled, isPresetConfigParamsLocked } from '../lib/presetConfig'
 import { isPrivacyHiddenConversation, isPrivacyHiddenTask } from '../lib/privacyMode'
 import { validateCustomProviderIds } from '../providers/customProviderSchema'
-import { skipSupportPromptForImportedData } from '../store/helpers'
 import { flushAgentConversations, getPersistableTask } from '../store/persistence'
 import { useStore } from '../store/state'
 
@@ -141,7 +140,6 @@ export async function applyTaskDomainState(options: ApplyTaskDomainOptions): Pro
   if (options.deletedConversationIds?.length) {
     await updateAgentConversations([], options.deletedConversationIds)
   }
-  skipSupportPromptForImportedData(finalTasks)
   if (options.importedImageIds?.length) {
     void scheduleMissingThumbnailBackfill(options.importedImageIds)
   }

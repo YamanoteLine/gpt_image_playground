@@ -34,9 +34,6 @@ export interface PersistedAppState {
   agentAssetPanelCollapsed: boolean
   favoriteCollections: FavoriteCollection[]
   defaultFavoriteCollectionId: string | null
-  supportPromptDismissed: boolean
-  supportPromptOpen: boolean
-  supportPromptSkippedForImportedData: boolean
   imageSourceUrls: Record<string, string>
   /** 首次启动时间戳；之前已完成的画廊任务默认视为已查看。 */
   galleryViewedBaselineAt?: number | null
@@ -115,9 +112,6 @@ export function createPersistedState(state: PersistedStateSource, includeLegacyA
     agentAssetPanelCollapsed: state.agentAssetPanelCollapsed,
     favoriteCollections: state.favoriteCollections,
     defaultFavoriteCollectionId: state.defaultFavoriteCollectionId,
-    supportPromptDismissed: state.supportPromptDismissed,
-    supportPromptOpen: state.supportPromptOpen,
-    supportPromptSkippedForImportedData: state.supportPromptSkippedForImportedData,
     imageSourceUrls: state.imageSourceUrls,
     galleryViewedBaselineAt: state.galleryViewedBaselineAt ?? null,
     autoRetryFailedTasks: state.autoRetryFailedTasks ?? false,
@@ -225,9 +219,6 @@ export function normalizePersistedState(
       agentAssetPanelCollapsed: Boolean(persistedState.agentAssetPanelCollapsed),
       favoriteCollections,
       defaultFavoriteCollectionId: resolveDefaultFavoriteCollectionId(favoriteCollections, preferredDefaultFavoriteCollectionId),
-      supportPromptDismissed: Boolean(persistedState.supportPromptDismissed),
-      supportPromptOpen: Boolean(persistedState.supportPromptOpen),
-      supportPromptSkippedForImportedData: Boolean(persistedState.supportPromptSkippedForImportedData),
       imageSourceUrls: isPlainRecord(persistedState.imageSourceUrls)
         ? Object.fromEntries(Object.entries(persistedState.imageSourceUrls).filter((entry): entry is [string, string] => isHttpUrl(entry[1])))
         : {},

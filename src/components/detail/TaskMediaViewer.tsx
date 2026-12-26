@@ -145,7 +145,7 @@ export default function TaskMediaViewer({
   }
 
   return (
-    <div className="md:w-1/2 w-full h-64 md:h-auto bg-sunken relative flex items-center justify-center flex-shrink-0 min-h-[16rem]">
+    <div className="md:w-1/2 w-full h-64 md:h-full md:min-h-0 bg-sunken relative flex items-center justify-center flex-shrink-0 min-h-[16rem]">
       {task.status === 'done' && outputLen > 0 && (
         <div className="absolute right-3 top-[15px] z-20 flex items-center gap-1.5">
           {currentOutputSlot && outputLen > 1 && (

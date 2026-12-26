@@ -11,13 +11,13 @@ import { normalizeFavoritePatch } from '../lib/favoriteState'
 import type { CallApiResult } from '../providers/imagePipeline'
 import type { AgentApiResultImage } from '../lib/agentApi'
 import { removeKeyedBackgroundFromDataUrl } from '../lib/transparentImage'
-import { getGalleryResultFields, deriveAgentImageActualParams, normalizeTaskAsyncJob, getGeneratedImageCount, getTaskLifecycle, isGalleryTask } from '../lib/taskState'
+import { getGalleryResultFields, deriveAgentImageActualParams, normalizeTaskAsyncJob, getTaskLifecycle, isGalleryTask } from '../lib/taskState'
 import { getReferencedImageIds } from '../lib/imageReferences'
 import { FetchConnectError, isTauri } from '../lib/platform'
 import { isPrivacyHiddenTask } from '../lib/privacyMode'
 import {
   activeBatch, deleteStoredImage,
-  countSuccessfulOutputImages, isAgentTask, SUPPORT_PROMPT_IMAGE_THRESHOLD, useStore, type AppState,
+  isAgentTask, useStore, type AppState,
 } from './state'
 import { putTask } from './persistence'
 import { notifyGalleryTaskViewed } from '../lib/galleryTaskViewed'
@@ -71,45 +71,6 @@ export function showTaskFailureNotification(task: TaskRecord) {
   // Agent 任务由所在回合统一通知，批量任务在整批结束时汇总失败数量
   if (isAgentTask(task) || activeBatch?.taskIds.has(task.id) || isTaskHiddenByPrivacyMode(task)) return
   showTaskCompletionNotification('图像生成失败', '请回到应用查看详情。', 'task-failure')
-}
-
-export function skipSupportPromptForImportedData(tasks: TaskRecord[]) {
-  const count = countSuccessfulOutputImages(tasks)
-  useStore.setState((state) => {
-    if (state.supportPromptDismissed) return {}
-    if (count <= SUPPORT_PROMPT_IMAGE_THRESHOLD) {
-      return { supportPromptSkippedForImportedData: false }
-    }
-    if (state.supportPromptOpen) return {}
-    return { supportPromptSkippedForImportedData: true }
-  })
-}
-
-export function showSupportPromptForExistingLocalData(tasks: TaskRecord[]) {
-  const count = countSuccessfulOutputImages(tasks)
-  useStore.setState((state) => {
-    if (state.supportPromptDismissed || state.supportPromptOpen) return {}
-    if (count <= SUPPORT_PROMPT_IMAGE_THRESHOLD) {
-      return { supportPromptSkippedForImportedData: false }
-    }
-    if (state.supportPromptSkippedForImportedData) return {}
-    return { supportPromptOpen: true }
-  })
-}
-
-function maybeOpenSupportPrompt(previousTasks: TaskRecord[], nextTasks: TaskRecord[], taskId: string) {
-  const state = useStore.getState()
-  if (state.supportPromptDismissed || state.supportPromptOpen || state.supportPromptSkippedForImportedData) return
-
-  const previousTask = previousTasks.find((task) => task.id === taskId)
-  const nextTask = nextTasks.find((task) => task.id === taskId)
-  if (!nextTask || previousTask?.status === 'done' || nextTask.status !== 'done' || getGeneratedImageCount(nextTask) === 0) return
-
-  const previousCount = countSuccessfulOutputImages(previousTasks)
-  const nextCount = countSuccessfulOutputImages(nextTasks)
-  if (previousCount <= SUPPORT_PROMPT_IMAGE_THRESHOLD && nextCount > SUPPORT_PROMPT_IMAGE_THRESHOLD) {
-    useStore.setState({ supportPromptOpen: true })
-  }
 }
 
 export function getCodexCliPromptKey(settings: AppSettings): string {
@@ -324,7 +285,6 @@ export function updateTaskInStore(taskId: string, patch: Partial<TaskRecord>) {
     scheduleAutomaticGalleryTaskRetry(task.id)
   }
   setTasks(updated)
-  maybeOpenSupportPrompt(tasks, updated, taskId)
   if (task) putTask(task)
 }
 
