@@ -8,7 +8,8 @@ import { buildAgentApiInput } from '../lib/agentInputBuilder'
 import { collectAgentRoundOutputImageSlots } from '../lib/agentImageReferences'
 import { agentDraftKey } from '../lib/inputDraftState'
 import { getTaskOutputSlots } from '../lib/taskState'
-import { setLanguage } from '../lib/i18n'
+import { getPromptStatistics } from '../lib/promptStatistics'
+import { getLanguage, setLanguage } from '../lib/i18n'
 
 vi.mock('../lib/db', async () => (await import('../test/storeTestHarness')).dbMock)
 vi.mock('../providers/registry', async (importOriginal) => ({
@@ -100,6 +101,17 @@ describe('custom task deletion cancels polling', () => {
 })
 
 describe('agent round deletion', () => {
+  let previousLanguage: ReturnType<typeof getLanguage>
+
+  beforeEach(() => {
+    previousLanguage = getLanguage()
+    setLanguage('zh-CN')
+  })
+
+  afterEach(() => {
+    setLanguage(previousLanguage)
+  })
+
   function setupReplies() {
     const rounds: AgentConversation['rounds'] = ['first', 'variant', 'followup', 'other'].map((id) => ({
       id, index: id === 'followup' ? 2 : 1, parentRoundId: id === 'followup' ? 'first' : null,
@@ -808,11 +820,19 @@ describe('agent round deletion', () => {
 })
 
 describe('task deletion', () => {
+  let previousLanguage: ReturnType<typeof getLanguage>
+
   beforeEach(async () => {
+    previousLanguage = getLanguage()
+    setLanguage('zh-CN')
     await resetStoreTestState({
       showToast: vi.fn(),
       setConfirmDialog: vi.fn(),
     })
+  })
+
+  afterEach(() => {
+    setLanguage(previousLanguage)
   })
 
   it('removes a deleted task from the current selection', async () => {
@@ -829,6 +849,23 @@ describe('task deletion', () => {
     expect(state.selectedTaskIds).toEqual([remaining.id])
     expect((await getAllTasks()).map((item) => item.id)).toEqual([remaining.id])
     expect(state.showToast).toHaveBeenCalledWith('任务已删除', 'success')
+  })
+
+  it('keeps prompt success statistics after deleting a task and clears them with the last task', async () => {
+    const deleted = task({ id: 'task-deleted', prompt: 'shared prompt', autoRetryFailures: 2 })
+    const remaining = task({ id: 'task-remaining', prompt: 'shared prompt' })
+    await Promise.all([putDbTask(deleted), putDbTask(remaining)])
+    useStore.setState({ tasks: [deleted, remaining] })
+
+    await removeTask(deleted)
+
+    expect(getPromptStatistics(useStore.getState().tasks, 'shared prompt')).toEqual({ successes: 2, failures: 2, rate: 0.5 })
+    expect(await getAllTasks()).toEqual([expect.objectContaining({ id: remaining.id, deletedPromptStats: { successes: 1, failures: 2 } })])
+
+    await removeTask(useStore.getState().tasks[0])
+
+    expect(getPromptStatistics(useStore.getState().tasks, 'shared prompt')).toEqual({ successes: 0, failures: 0, rate: null })
+    expect(await getAllTasks()).toEqual([])
   })
 
   it('preserves historical image numbers after deleting failed, individual and whole task outputs', async () => {
