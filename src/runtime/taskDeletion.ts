@@ -15,6 +15,7 @@ import { deleteUnreferencedImageIds, taskMatchesFilterStatus, taskHasOutputError
 import { agentRuntime, getAgentRoundControllerKey, markAgentTaskDeletedWhileRunning, scrubAgentOutputPayloadsForDeletedTasks, persistTaskDeletionCleanup, stopAgentImageTasks } from './agentHelpers'
 import { clearTaskExecution } from './taskRunner'
 import { t } from '../lib/i18n'
+import { getPromptStatisticsByPrompt } from '../lib/promptStatistics'
 
 export type AgentDeletionResult = 'deleted' | 'deleted-with-warning' | 'running' | 'not-found'
 
@@ -250,8 +251,35 @@ export async function removeTaskOutput(taskId: string, output: { imageId: string
 async function removeTasks(taskIds: string[], updateState?: TaskDeletionStateUpdater) {
   const toDelete = new Set(taskIds)
   let deletedTasks: TaskRecord[] = []
+  const updatedPromptStats = new Map<string, TaskRecord>()
   useStore.setState((state) => {
     deletedTasks = state.tasks.filter((task) => toDelete.has(task.id))
+    const deletedPromptStats = getPromptStatisticsByPrompt(state.tasks)
+    const remainingTasks = state.tasks.filter((task) => !toDelete.has(task.id))
+    const remainingByPrompt = new Map<string, TaskRecord[]>()
+    for (const task of remainingTasks) {
+      const matching = remainingByPrompt.get(task.prompt) ?? []
+      matching.push(task)
+      remainingByPrompt.set(task.prompt, matching)
+    }
+    const tasksWithPromptStats = remainingTasks.map((task) => {
+      const matching = remainingByPrompt.get(task.prompt) ?? []
+      if (!deletedTasks.some((deletedTask) => deletedTask.prompt === task.prompt)) return task
+      const stats = deletedPromptStats.get(task.prompt)
+      const keeper = matching[0]?.id === task.id
+      const liveSuccesses = matching.filter((item) => item.status === 'done' && item.finishedAt != null).length
+      const liveFailures = matching.reduce((count, item) => count + (
+        item.status === 'running' || item.finishedAt == null ? 0 : item.autoRetryFailures ?? (item.status === 'error' ? 1 : 0)
+      ), 0)
+      const next = {
+        ...task,
+        deletedPromptStats: keeper && stats
+          ? { successes: stats.successes - liveSuccesses, failures: stats.failures - liveFailures }
+          : undefined,
+      }
+      updatedPromptStats.set(task.id, next)
+      return next
+    })
     const streamPreviews = { ...state.streamPreviews }
     const streamPreviewSlots = { ...state.streamPreviewSlots }
     for (const taskId of toDelete) {
@@ -259,7 +287,7 @@ async function removeTasks(taskIds: string[], updateState?: TaskDeletionStateUpd
       delete streamPreviewSlots[taskId]
     }
     return {
-      tasks: state.tasks.filter((task) => !toDelete.has(task.id)),
+      tasks: tasksWithPromptStats,
       selectedTaskIds: state.selectedTaskIds.filter((id) => !toDelete.has(id)),
       streamPreviews,
       streamPreviewSlots,
@@ -276,6 +304,10 @@ async function removeTasks(taskIds: string[], updateState?: TaskDeletionStateUpd
 
   const cleanup = scrubAgentOutputPayloadsForDeletedTasks(deletedTasks)
   const updatedTasks = new Map(cleanup.updatedTasks.map((task) => [task.id, task]))
+  for (const [id, task] of updatedPromptStats) {
+    const cleanedTask = updatedTasks.get(id) ?? task
+    updatedTasks.set(id, { ...cleanedTask, deletedPromptStats: task.deletedPromptStats })
+  }
   const updatedConversations = new Map(cleanup.updatedConversations.map((conversation) => [conversation.id, conversation]))
   if (updateState) {
     useStore.setState((state) => {

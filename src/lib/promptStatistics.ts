@@ -7,8 +7,9 @@ function getTaskPromptFailureCount(task: TaskRecord) {
 
 export function getPromptStatistics(tasks: TaskRecord[], prompt: string) {
   const matching = tasks.filter((task) => task.prompt === prompt)
-  const successes = matching.filter((task) => task.status === 'done' && task.finishedAt != null).length
-  const failures = matching.reduce((count, task) => count + getTaskPromptFailureCount(task), 0)
+  const deletedStats = matching.find((task) => task.deletedPromptStats)?.deletedPromptStats
+  const successes = (deletedStats?.successes ?? 0) + matching.filter((task) => task.status === 'done' && task.finishedAt != null).length
+  const failures = (deletedStats?.failures ?? 0) + matching.reduce((count, task) => count + getTaskPromptFailureCount(task), 0)
   const total = successes + failures
   return { successes, failures, rate: total ? successes / total : null }
 }
@@ -17,6 +18,10 @@ export function getPromptStatisticsByPrompt(tasks: TaskRecord[]) {
   const totals = new Map<string, { successes: number; failures: number }>()
   for (const task of tasks) {
     const stats = totals.get(task.prompt) ?? { successes: 0, failures: 0 }
+    if (task.deletedPromptStats) {
+      stats.successes += task.deletedPromptStats.successes
+      stats.failures += task.deletedPromptStats.failures
+    }
     if (task.status === 'done' && task.finishedAt != null) stats.successes++
     stats.failures += getTaskPromptFailureCount(task)
     totals.set(task.prompt, stats)

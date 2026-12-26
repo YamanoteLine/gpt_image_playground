@@ -437,6 +437,8 @@ export interface TaskRecord {
   viewed?: boolean
   autoRetryTracked?: boolean
   autoRetryFailures?: number
+  /** 同一提示词已删除任务的成功与失败次数，保存在该提示词的一条剩余任务上 */
+  deletedPromptStats?: { successes: number; failures: number }
   lastAutoRetryAt?: number
   /** 是否收藏 */
   isFavorite?: boolean
