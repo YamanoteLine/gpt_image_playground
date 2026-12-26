@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   db: {
-    CURRENT_THUMBNAIL_MAX_SIZE: 720,
     CURRENT_THUMBNAIL_VERSION: 2,
     getImage: vi.fn(),
     getImageMeta: vi.fn(),

@@ -7,22 +7,23 @@ import { clearUrlSettingParams, hasUrlSettingParams } from './lib/urlSettings'
 import { createDefaultDeploymentProfile, hasDefaultPresetConfig } from './providers/profileConfig'
 import { getCustomProviderConfigUrl, hasEmbeddedDefaultConfig, loadCustomProviderSettingsFromUrl, loadEmbeddedDefaultConfig } from './lib/customProviderConfigUrl'
 import { createErrorDialog } from './lib/errorDialog'
+import { t, useLanguage } from './lib/i18n'
 import { setPresetConfig } from './lib/presetConfig'
 import { useDockerApiUrlMigrationNotice } from './hooks/useDockerApiUrlMigrationNotice'
-import { useAppFonts } from './hooks/useAppFonts'
 import { useColorMode } from './hooks/useColorMode'
+import { useLanguageSetting } from './hooks/useLanguageSetting'
 import { useCloseConfirm } from './hooks/useCloseConfirm'
 import { promptImportLink, useImportLinks } from './hooks/useImportLinks'
 import { useAutoUpdateCheck } from './hooks/useReleaseUpdates'
 import { useSaveLocationPrompt } from './hooks/useSaveLocationPrompt'
 import { usePrivacyModeShortcut } from './hooks/usePrivacyMode'
 import Header from './components/Header'
+import MetadataViewer from './components/MetadataViewer'
 import SearchBar from './components/SearchBar'
 import TaskGrid from './components/TaskGrid'
 import AgentWorkspace from './components/AgentWorkspace'
 import InputBar from './components/InputBar'
 import DetailModal from './components/DetailModal'
-import SamePromptTasksWindow from './components/SamePromptTasksWindow'
 import Lightbox from './components/Lightbox'
 import SettingsModal from './components/SettingsModal'
 import UpdateModal from './components/UpdateModal'
@@ -34,10 +35,10 @@ import MaskEditorModal from './components/MaskEditorModal'
 import SketchBoardModal from './components/SketchBoardModal'
 import TitleBar from './components/TitleBar'
 import ImageContextMenu from './components/ImageContextMenu'
-import MetadataViewer from './components/MetadataViewer'
+import SupportPromptModal from './components/SupportPromptModal'
 import AnnouncementModal from './components/AnnouncementModal'
 import { preloadMarkdownRenderer } from './components/MarkdownRenderer'
-import { SKILL_LABEL } from './components/settings/SkillSettingsSection'
+import { getSkillLabel } from './components/settings/SkillSettingsSection'
 import { FavoriteCollectionPickerModal, FavoriteCollectionsView, ManageCollectionsModal } from './components/FavoriteCollections'
 import { showStartupNotices, type NoticeSection } from './components/startupNotice'
 import { useGlobalClickSuppression } from './lib/clickSuppression'
@@ -52,6 +53,7 @@ import { getTauriStorageLoadError } from './lib/tauriStorage'
 let defaultConfigImportStarted = false
 
 export default function App() {
+  const language = useLanguage()
   const appMode = useStore((s) => s.appMode)
   const filterFavorite = useStore((s) => s.filterFavorite)
   const activeFavoriteCollectionId = useStore((s) => s.activeFavoriteCollectionId)
@@ -61,10 +63,10 @@ export default function App() {
   const privacyModeEpoch = useStore((s) => s.privacyModeEpoch)
   const settingsModalEpoch = useStore((s) => s.settingsModalEpoch)
   const [startupImportDone, setStartupImportDone] = useState(false)
-  const [metadataViewerOpen, setMetadataViewerOpen] = useState(false)
+  const [showMetadataViewer, setShowMetadataViewer] = useState(false)
   useDockerApiUrlMigrationNotice()
-  useAppFonts()
   useColorMode()
+  useLanguageSetting()
   useGlobalClickSuppression()
   useCloseConfirm()
   useSaveLocationPrompt()
@@ -79,28 +81,36 @@ export default function App() {
 
   useEffect(() => {
     if (!isTauri) return
-    // 安装的 Skill 是复制过去的，不会随客户端升级；启动时把内容已过时的更新为当前版本，未安装的不处理
-    void getSkillInfo()
+    let cancelled = false
+    // 安装的 Skill 是复制过去的，启动及切换语言时将内容与目标版本不一致的同步更新，未安装和非本应用的目录不处理
+    void getSkillInfo(language)
       .then(async (info) => {
+        if (cancelled) return
         const outdated = info.skills.filter((s) => s.state === 'outdated')
         if (!outdated.length) return
         // 各处分别更新，一处失败不影响另一处；失败时原有的 Skill 保持不变
         const failed: string[] = []
         for (const s of outdated) {
+          if (cancelled) return
           try {
-            await installSkill(s.id)
+            await installSkill(s.id, language)
           } catch (err) {
-            console.warn(`自动更新 ${SKILL_LABEL[s.id]} 的 Skill 失败：`, err)
-            failed.push(SKILL_LABEL[s.id])
+            const label = getSkillLabel(s.id)
+            console.warn(`自动更新 ${label} 的 Skill 失败：`, err)
+            failed.push(label)
           }
         }
+        if (cancelled) return
         useStore.getState().showToast(
-          failed.length ? `Skill 自动更新失败（${failed.join('、')}），可在「设置 → Skill」中手动更新` : 'Skill 已更新到当前版本',
+          failed.length ? t('app.couldNotUpdateTheseSkillsAutomaticallyUpdate', { failed: failed.join(t('common.separator')) }) : t('app.skillsAreUpToDate'),
           failed.length ? 'error' : 'success',
         )
       })
-      .catch((err) => console.warn('读取 Skill 的安装状态失败：', err))
-  }, [])
+      .catch((err) => {
+        if (!cancelled) console.warn('读取 Skill 的安装状态失败：', err)
+      })
+    return () => { cancelled = true }
+  }, [language])
 
   useEffect(() => {
     if (!('requestIdleCallback' in window)) {
@@ -129,20 +139,20 @@ export default function App() {
           // unavailable 涵盖目录不可写、数据库版本过高、版本信息损坏、无法打开数据库等，按 Rust 侧的说明区分建议
           const unavailable = err.code === 'unavailable'
           const advice = !unavailable
-            ? '读取设置时数据库出错，可能已损坏。可以先在「设置 → 数据管理」中尝试导出备份，再反馈问题。'
-            : err.message.includes('不可写')
+            ? t('app.theSettingsDatabaseCouldNotBeRead')
+            : err.message.includes('不可写') || err.message.includes('not writable')
               ? custom
-                ? '请在「设置 → 数据管理」中把数据目录改到有写权限的位置。'
-                : '可能装在了需要管理员权限的位置，比如 C:\\Program Files。可以重新安装到其他位置，或在「设置 → 数据管理」中更改数据目录。'
-              : err.message.includes('高于当前客户端')
-                ? '数据目录由更新版本的客户端创建，请升级到最新版本的客户端后再打开。'
-                : '数据库可能被其他程序占用或已损坏，关闭相关程序后重启再尝试。'
+                ? t('app.chooseAWritableDataFolderInSettings')
+                : t('app.theInstallationFolderMayRequireAdministratorAccess')
+              : err.message.includes('高于当前客户端') || err.message.includes('newer than this app supports')
+                ? t('app.aNewerAppVersionCreatedThisData')
+                : t('app.anotherProgramMayBeUsingTheDatabase')
           sections.push({
-            title: '无法保存数据',
+            title: t('app.unableToSaveData'),
             message: unavailable
-              ? '数据目录无法使用，这次的改动不会被保存。'
-              : '读取设置失败，当前是默认设置，这次的改动不会被保存。',
-            details: [`原因：${err.message}`, advice],
+              ? t('app.theDataFolderIsUnavailableChangesMade')
+              : t('app.theAppCouldNotLoadYourSettings'),
+            details: [t('app.reason', { message: err.message }), advice],
           })
         }
         sections.push(...notices.filter((notice) => notice.kind === 'warning'))
@@ -220,7 +230,7 @@ export default function App() {
       .catch((error) => {
         console.warn('启动时加载配置失败', error)
         setPresetConfig(useStore.getState().previousPresetConfig)
-        useStore.getState().setConfirmDialog(createErrorDialog('预置配置加载失败', error, '启动时加载配置失败，已保留原有预置配置。'))
+        useStore.getState().setConfirmDialog(createErrorDialog(t('app.couldNotLoadPresetConfiguration'), error, t('app.theAppCouldNotLoadThePreset')))
       })
       .finally(() => {
         // 不等待用户确认，客户端的剪贴板和 deep link 监听依赖它
@@ -243,13 +253,8 @@ export default function App() {
   return (
     <>
       <div data-page-scroll>
-        <Header
-          metadataViewerOpen={metadataViewerOpen}
-          onToggleMetadataViewer={() => setMetadataViewerOpen((open) => !open)}
-        />
-        {metadataViewerOpen ? (
-          <MetadataViewer onClose={() => setMetadataViewerOpen(false)} />
-        ) : appMode === 'agent' ? (
+        <Header onOpenMetadata={() => setShowMetadataViewer(true)} />
+        {appMode === 'agent' ? (
           <AgentWorkspace />
         ) : (
           <main data-home-main data-drag-select-surface className="pb-48">
@@ -260,16 +265,14 @@ export default function App() {
           </main>
         )}
       </div>
-      <div className={metadataViewerOpen ? 'hidden' : undefined}>
-        <InputBar key={`input-${privacyModeEpoch}`} />
-      </div>
+      <InputBar key={`input-${privacyModeEpoch}`} suspendDragUpload={showMetadataViewer} />
       <DetailModal key={`detail-${privacyModeEpoch}`} />
-      <SamePromptTasksWindow />
       <Lightbox key={`lightbox-${privacyModeEpoch}`} />
       <SettingsModal key={`settings-${settingsModalEpoch}`} />
       <UpdateModal />
       <DataProgressDialog />
       <ConfirmDialog />
+      <SupportPromptModal />
       {/* 等启动时的任务加载和预置配置导入完成，再按图片数量等条件筛选公告 */}
       <AnnouncementModal ready={startupImportDone} />
       <FavoriteCollectionPickerModal />
@@ -277,6 +280,7 @@ export default function App() {
       <MaskEditorModal key={`mask-${privacyModeEpoch}`} />
       <SketchBoardModal key={`sketch-${privacyModeEpoch}`} />
       <ImageContextMenu key={`menu-${privacyModeEpoch}`} />
+      {showMetadataViewer && <MetadataViewer onClose={() => setShowMetadataViewer(false)} />}
       {createPortal(<>
         <Toast />
         <DbBlockedNotice />

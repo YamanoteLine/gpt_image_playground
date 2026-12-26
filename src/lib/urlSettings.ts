@@ -1,7 +1,7 @@
 import type { ApiProfile, AppSettings } from '../types'
 import { supportsResponsesApi } from '../domain/image/modelCatalog'
 import { normalizeCustomProviderDefinitions, validateCustomProviderIds } from '../providers/customProviderSchema'
-import { isBuiltInProvider } from '../providers/providerOptions'
+import { getProfileOptions, isBuiltInProvider } from '../providers/providerOptions'
 import { hasSameProfileTarget, normalizeProfileBaseUrl, normalizeReasoningEffort, normalizeStreamPartialImages, parseProfileQuery } from './defaultApiUrl'
 import {
   DEFAULT_IMAGES_MODEL,
@@ -16,6 +16,7 @@ import {
 import { findEquivalentApiProfile, mergeImportedSettings } from '../providers/presetMerge'
 import { normalizeSettings } from '../store/settingsSchema'
 import { isRecord } from './isRecord'
+import { t } from '../i18n'
 import { getPresetProfile, isPresetConfigOnlyEnabled, isPresetConfigParamsLocked, isPresetProfile, isPresetProfileLocked } from './presetConfig'
 
 const URL_SETTING_KEYS = ['settings', 'profileId', 'apiUrl', 'apiKey', 'codexCli', 'apiMode', 'model', 'imageGenerationModel', 'profileName', 'reasoningEffort', 'streamImages', 'streamPartialImages', 'transparentBackgroundMethod', 'svgModel', 'svgReasoningEffort', 'responseFormatB64Json', 'showInModelList', 'timeout']
@@ -39,7 +40,7 @@ export function getUrlSettingsPayload(searchParams: URLSearchParams, validate = 
       for (const profile of value.profiles) {
         if (isRecord(profile) && typeof profile.provider === 'string' && !isBuiltInProvider(profile.provider)
           && !providers.some((p) => p.id === profile.provider)) {
-          throw new Error(`分享配置引用了不存在的服务商「${profile.provider}」`)
+          throw new Error(t('settingsMessages.sharedConfigReferencesUnknownProvider', { provider: profile.provider }))
         }
       }
     }
@@ -71,6 +72,7 @@ function ensureUrlSettingsProfileIds(value: { profiles?: unknown, customProvider
   const usedIds = new Set(current.profiles.map((profile) => profile.id))
   const explicitIds = new Set<string>()
   const emittedIds = new Set<string>()
+  const defaultName = t('providers.urlParamConfiguration')
   for (const item of value.profiles) {
     const id = isRecord(item) && typeof item.id === 'string' ? item.id.trim() : ''
     if (id) {
@@ -82,23 +84,32 @@ function ensureUrlSettingsProfileIds(value: { profiles?: unknown, customProvider
     ...value,
     profiles: value.profiles.map((profile) => {
       if (!isRecord(profile)) return profile
+      const hasName = typeof profile.name === 'string' && Boolean(profile.name.trim())
       if (typeof profile.id === 'string' && profile.id.trim() && !emittedIds.has(profile.id.trim())) {
-        emittedIds.add(profile.id.trim())
-        return { ...profile, id: profile.id.trim() }
+        const id = profile.id.trim()
+        emittedIds.add(id)
+        const existing = !hasName ? current.profiles.find((saved) => saved.id === id) : undefined
+        return { ...profile, id, ...(!hasName && { name: existing?.name ?? defaultName }) }
       }
       if (typeof profile.id !== 'string' || !profile.id.trim()) {
         const normalized = normalizeSettings({ customProviders: value.customProviders, profiles: [profile] }).profiles[0]
-        const contentKey = query ? getApiProfileDedupKey : getApiProfileContentKey
+        const contentKey = query
+          ? getApiProfileDedupKey
+          : (item: ApiProfile) => getApiProfileContentKey(hasName ? item : { ...item, name: '' })
         const key = contentKey(normalized)
         const existing = current.profiles.find((saved) =>
           !explicitIds.has(saved.id) && !emittedIds.has(saved.id)
           && (!query?.name || saved.name.trim() === query.name) && contentKey(saved) === key)
         if (existing) {
           emittedIds.add(existing.id)
-          return { ...profile, id: existing.id }
+          return { ...profile, id: existing.id, ...(!hasName && { name: existing.name }) }
         }
       }
-      return { ...profile, id: createImportedProfileId(typeof profile.provider === 'string' ? profile.provider : 'openai', usedIds) }
+      return {
+        ...profile,
+        id: createImportedProfileId(typeof profile.provider === 'string' ? profile.provider : 'openai', usedIds),
+        ...(!hasName && { name: defaultName }),
+      }
     }),
   }
 }
@@ -162,12 +173,15 @@ function buildPresetConfigOnlySettingsFromUrlParams(settings: AppSettings, searc
   if (matched) {
     if (typeof matched.apiKey === 'string') patch.apiKey = matched.apiKey
     if (!apiKeyOnly) {
+      const options = getProfileOptions(targetProfile.provider)
       if (typeof matched.name === 'string' && matched.name.trim()) patch.name = matched.name.trim()
       if (typeof matched.baseUrl === 'string') patch.baseUrl = matched.baseUrl
       if (typeof matched.model === 'string' && matched.model.trim()) patch.model = matched.model.trim()
       if (typeof matched.imageGenerationModel === 'string') patch.imageGenerationModel = matched.imageGenerationModel.trim()
-      if (typeof matched.svgModel === 'string') patch.svgModel = matched.svgModel.trim() || undefined
-      if (matched.svgReasoningEffort !== undefined) patch.svgReasoningEffort = normalizeReasoningEffort(matched.svgReasoningEffort)
+      if (options.supportsSvgModel && typeof matched.svgModel === 'string') patch.svgModel = matched.svgModel.trim() || undefined
+      if (options.supportsSvgOptions && matched.svgReasoningEffort !== undefined) {
+        patch.svgReasoningEffort = normalizeReasoningEffort(matched.svgReasoningEffort)
+      }
       if (typeof matched.showInModelList === 'boolean') patch.showInModelList = matched.showInModelList
       if (typeof matched.timeout === 'number' && Number.isFinite(matched.timeout)) patch.timeout = matched.timeout
       if (typeof matched.apiProxy === 'boolean') patch.apiProxy = matched.apiProxy
@@ -178,9 +192,15 @@ function buildPresetConfigOnlySettingsFromUrlParams(settings: AppSettings, searc
       if (targetProfile.provider !== 'fal' && typeof matched.codexCli === 'boolean') patch.codexCli = matched.codexCli
       if (supportsResponses) {
         if (matched.apiMode === 'images' || matched.apiMode === 'responses') patch.apiMode = matched.apiMode
-        if (matched.reasoningEffort !== undefined) patch.reasoningEffort = normalizeReasoningEffort(matched.reasoningEffort)
-        if (typeof matched.streamImages === 'boolean') patch.streamImages = matched.streamImages
-        if (matched.streamPartialImages !== undefined) patch.streamPartialImages = normalizeStreamPartialImages(matched.streamPartialImages)
+      }
+      if (options.reasoningEffort && matched.reasoningEffort !== undefined) {
+        patch.reasoningEffort = normalizeReasoningEffort(matched.reasoningEffort)
+      }
+      if (options.streaming && typeof matched.streamImages === 'boolean') {
+        patch.streamImages = matched.streamImages
+      }
+      if (options.streamPartialImages && matched.streamPartialImages !== undefined) {
+        patch.streamPartialImages = normalizeStreamPartialImages(matched.streamPartialImages)
       }
     }
   }
@@ -291,10 +311,12 @@ function buildRegularSettingsFromUrlParams(current: AppSettings, searchParams: U
   const defaults = provider === 'openai'
     ? createDefaultOpenAIProfile({ apiMode, model: getDefaultModelForMode(apiMode) })
     : { apiKey: '', apiProxy: false, ...(supportsResponsesApi(provider) ? { imageGenerationModel: DEFAULT_IMAGES_MODEL } : {}) }
-  const profile = { ...defaults, provider, name: 'URL 参数配置', ...patch, id }
+  const profile = { ...defaults, provider, name: t('providers.urlParamConfiguration'), ...patch, id }
   if (target) return updateProfile(target.id, { ...normalizeApiProfile(profile), isDefault: target.isDefault })
   return mergeUrlSettings(settings, ensureUrlSettingsProfileIds({ profiles: [profile] }, settings, patch), patch)
 }
+
+export { getProfileUnsupportedModelWarnings, type UnsupportedProfileModelWarning } from './modelSupportHelpers'
 
 export function buildSettingsFromUrlParams(currentSettings: Partial<AppSettings> | unknown, searchParams: URLSearchParams): Partial<AppSettings> {
   const current = normalizeSettings(currentSettings)

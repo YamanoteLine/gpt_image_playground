@@ -9,6 +9,7 @@ import { useStore } from '../store'
 import { createDefaultOpenAIProfile } from '../providers/profileConfig'
 import { DEFAULT_SETTINGS, normalizeSettings } from '../store/settingsSchema'
 import { normalizeParamsForSettings, prepareImageRequest } from '../domain/image'
+import { setLanguage } from '../lib/i18n'
 import { callImageApi } from '../providers/registry'
 import DetailModal from './DetailModal'
 import TaskCard from './TaskCard'
@@ -77,84 +78,16 @@ describe('任务详情参数', () => {
     expect(renderToStaticMarkup(<DetailModal />)).not.toContain('生成图像：')
   })
 
-  it('使用方向键按画廊时间顺序切换详情，并在编辑框聚焦时保留输入行为', async () => {
-    const newer: TaskRecord = {
-      id: 'newer', prompt: 'newer', params: DEFAULT_PARAMS, inputImageIds: [], outputImages: [],
-      status: 'done', error: null, createdAt: 20, finishedAt: 21, elapsed: 1,
+  it('localizes the built-in provider while showing the saved profile name verbatim', () => {
+    try {
+      setLanguage('en')
+      renderTask({ apiProvider: 'bytedance', apiProfileName: '我的配置' })
+      const html = renderToStaticMarkup(<DetailModal />)
+      expect(html).toContain('ByteDance')
+      expect(html).toContain('我的配置')
+    } finally {
+      setLanguage('zh-CN')
     }
-    const older: TaskRecord = {
-      id: 'older', prompt: 'older', params: DEFAULT_PARAMS, inputImageIds: [], outputImages: [],
-      status: 'done', error: null, createdAt: 10, finishedAt: 11, elapsed: 1,
-    }
-    useStore.setState({ tasks: [older, newer], detailTaskId: newer.id, filterStatus: 'all', searchQuery: '' })
-    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-    const el = document.createElement('div')
-    const root = createRoot(el)
-    onTestFinished(async () => {
-      await act(async () => root.unmount())
-      vi.unstubAllGlobals()
-    })
-
-    await act(async () => root.render(<DetailModal />))
-    await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })))
-    expect(useStore.getState().detailTaskId).toBe(older.id)
-    await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })))
-    expect(useStore.getState().detailTaskId).toBe(newer.id)
-
-    const input = document.createElement('input')
-    el.append(input)
-    input.focus()
-    await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })))
-    expect(useStore.getState().detailTaskId).toBe(newer.id)
-  })
-
-  it('大图打开和关闭时保留任务详情弹层，避免闪出后方画廊', async () => {
-    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-    document.body.innerHTML = '<div id="app-layer"><div id="root"></div></div><div id="app-dialogs"></div><div id="confirm-dialogs"></div>'
-    const task: TaskRecord = {
-      id: 'detail-layer-task', prompt: 'example', params: DEFAULT_PARAMS,
-      inputImageIds: [], outputImages: [], status: 'done', error: null,
-      createdAt: 1, finishedAt: 2, elapsed: 1, sourceMode: 'agent',
-    }
-    useStore.setState({ tasks: [task], detailTaskId: task.id, lightboxImageId: null, filterStatus: 'all', searchQuery: '' })
-    const root = createRoot(document.getElementById('root')!)
-    onTestFinished(async () => {
-      await act(async () => root.unmount())
-      document.body.innerHTML = ''
-      useStore.setState({ detailTaskId: null, lightboxImageId: null, lightboxImageList: [], lightboxImageIndex: -1 })
-      vi.unstubAllGlobals()
-    })
-
-    await act(async () => root.render(<DetailModal />))
-    const detailBefore = document.querySelector('#app-dialogs .modal-shell')
-    expect(detailBefore).not.toBeNull()
-
-    await act(async () => {
-      useStore.getState().setLightboxImageId('preview-image', ['preview-image'])
-      root.render(<DetailModal />)
-    })
-    expect(document.querySelector('#app-dialogs .modal-shell')).toBe(detailBefore)
-
-    await act(async () => {
-      useStore.getState().setLightboxImageId(null)
-      root.render(<DetailModal />)
-    })
-    expect(document.querySelector('#app-dialogs .modal-shell')).toBe(detailBefore)
-  })
-
-  it('桌面任务详情使用固定高度，预览图加载不改变弹窗尺寸', () => {
-    renderTask({ outputImages: ['preview-image'] })
-    const html = renderToStaticMarkup(<DetailModal />)
-    expect(html).toContain('md:h-[90vh]')
-    expect(html).toContain('md:max-h-[800px]')
-    expect(html).toContain('md:h-full md:min-h-0')
-  })
-
-  it('在任务卡上同时显示当前失败与先前自动重试失败次数', () => {
-    renderTask({ status: 'error', error: '接口失败', retryFailureCount: 3 })
-    const card = renderToStaticMarkup(<TaskCard task={useStore.getState().tasks[0]} onReuse={vi.fn()} onEditOutputs={vi.fn()} onDelete={vi.fn()} onClick={vi.fn()} enableSamePromptSearch />)
-    expect(card).toContain('aria-label="此前失败 4 次"')
-    expect(card).toContain('>4次</span>')
   })
 
   it.each(['example', '生成图像：\nexample\n请使用 google:search 搜索相关信息。'])('附加提示词不导致原文被标记为 API 改写：%s', (revisedPrompt) => {
@@ -296,21 +229,71 @@ describe('任务详情参数', () => {
     expect(renderTask({ ...task, params: { ...task.params, output_compression: 0 } })).toContain('压缩率0|80')
   })
 
-  it.each(['google', 'openai', 'custom-example'])('Gemini 2.5 仅在原生接口隐藏分辨率：%s', (provider) => {
-    const profile = createDefaultOpenAIProfile({ provider, model: 'gemini-2.5-flash-image' })
+  it.each([
+    ['google', 'gemini-nano-banana-3', true],
+    ['openai', 'gemini-nano-banana-3', true],
+    ['custom-example', 'gemini-nano-banana-3', false],
+  ] as const)('按接口是否支持分辨率展示分辨率参数：%s', (provider, model, showsResolution) => {
+    const profile = createDefaultOpenAIProfile({ provider, model })
     const settings = normalizeSettings({ ...DEFAULT_SETTINGS, profiles: [profile], activeProfileId: profile.id,
-      customProviders: provider === 'custom-example' ? [{ id: provider, name: 'Example', submit: { path: 'images', body: { resolution: '$params.resolution' } } }] : [],
+      customProviders: provider === 'custom-example' ? [{ id: provider, name: 'Example', submit: { path: 'images', body: { prompt: '$prompt' } } }] : [],
     })
-    const params = normalizeParamsForSettings({ ...DEFAULT_PARAMS, resolution: '1K' }, settings)
-    expect(params.resolution).toBe(provider === 'google' ? undefined : '1K')
+    const params = normalizeParamsForSettings({ ...DEFAULT_PARAMS, resolution: '8K' }, settings)
+    expect(params.resolution).toBe(showsResolution ? '8K' : undefined)
     const text = renderTask({ apiProvider: provider, apiModel: profile.model, params })
-    expect(text.includes('分辨率')).toBe(provider !== 'google')
+    expect(text.includes('分辨率')).toBe(showsResolution)
   })
 
   it('fal.ai 不展示未发送的压缩率和审核参数', () => {
     const text = renderTask({ apiProvider: 'fal', params: { ...DEFAULT_PARAMS, output_format: 'webp' } })
     expect(text).not.toContain('压缩率')
     expect(text).not.toContain('审核')
+    expect(text).not.toContain('安全容忍度')
+  })
+
+  it('仅 fal.ai Nano Banana 新任务在详情中展示安全容忍度，历史缺字段任务不误显示', () => {
+    const explicit = renderTask({
+      apiProvider: 'fal',
+      apiModel: 'google/nano-banana-3',
+      params: { ...DEFAULT_PARAMS, output_format: 'svg', safety_tolerance: '6', resolution: '8K', aspect_ratio: '16:9' },
+    })
+    expect(explicit).toContain('安全容忍度6')
+    expect(explicit.indexOf('安全容忍度6')).toBeLessThan(explicit.indexOf('数量'))
+
+    const defaultVal = renderTask({
+      apiProvider: 'fal',
+      apiModel: 'fal-ai/nano-banana-2',
+      params: { ...DEFAULT_PARAMS, safety_tolerance: '4', aspect_ratio: '1:1', resolution: '2K' },
+    })
+    expect(defaultVal).toContain('安全容忍度4')
+
+    const legacy = renderTask({
+      apiProvider: 'fal',
+      apiModel: 'fal-ai/nano-banana-2',
+      params: { ...DEFAULT_PARAMS, safety_tolerance: undefined, aspect_ratio: '1:1', resolution: '2K' },
+    })
+    expect(legacy).not.toContain('安全容忍度')
+
+    for (const source of [
+      { apiProvider: 'google', apiModel: 'gemini-nano-banana-3' },
+      { apiProvider: 'new-api', apiModel: 'gemini-nano-banana-3' },
+      { apiProvider: 'fal', apiModel: 'openai/gpt-image-2.6/sunburst' },
+      { apiProvider: 'fal', apiModel: 'bytedance/seedream/v5.5/text-to-image' },
+      { apiProvider: 'fal', apiModel: 'xai/grok-imagine-image/v2.0' },
+    ]) {
+      const text = renderTask({ ...source, params: { ...DEFAULT_PARAMS, safety_tolerance: '6' } })
+      expect(text).not.toContain('安全容忍度')
+    }
+  })
+
+  it('Nano Banana 3 原生任务在详情中展示格式与背景选项', () => {
+    const text = renderTask({
+      apiProvider: 'google',
+      apiModel: 'gemini-nano-banana-3',
+      params: { ...DEFAULT_PARAMS, output_format: 'svg', background: 'transparent', resolution: '8K', aspect_ratio: '16:9' },
+    })
+    expect(text).toContain('格式svg')
+    expect(text).toContain('背景透明')
   })
 
   it.each([{}, { apiProvider: 'openai', apiMode: 'responses', apiModel: 'gemini-example-image' }] as Partial<TaskRecord>[])('旧任务和 Responses 图像工具保留通用参数：%j', (source) => {

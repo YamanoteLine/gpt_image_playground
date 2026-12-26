@@ -73,6 +73,30 @@ describe('validateApiProfile', () => {
       apiProxy: true,
     }))).toBe('缺少 API URL')
   })
+
+  it('returns an unsupported model error for deprecated or mismatched models', () => {
+    expect(validateApiProfile(createDefaultOpenAIProfile({
+      apiKey: 'test-key',
+      model: 'gpt-image-1',
+    }))).toBe('仅支持 GPT Image 2 及以上图像模型')
+    expect(validateApiProfile(createDefaultOpenAIProfile({
+      provider: 'google',
+      apiKey: 'test-key',
+      model: 'imagen-3.0-generate-002',
+    }))).toBe('Google 已下线 Imagen 系列，请改用 Nano Banana')
+    expect(validateApiProfile(createDefaultOpenAIProfile({
+      apiKey: 'test-key',
+      apiMode: 'responses',
+      model: 'gpt-6.2-sol',
+      imageGenerationModel: 'gpt-image-1.5',
+    }))).toBe('仅支持 GPT Image 2 及以上图像模型')
+    expect(validateApiProfile(createDefaultOpenAIProfile({
+      apiKey: 'test-key',
+      apiMode: 'responses',
+      model: 'gpt-6.2-sol',
+      imageGenerationModel: 'gemini-4-hydrogen',
+    }))).toBe('此模型为文本模型，不支持直接生成图像')
+  })
 })
 
 describe('normalizeApiProfile', () => {
@@ -143,23 +167,13 @@ describe('normalizeSettings', () => {
     expect(normalizeSettings({ colorMode: 'bogus' }).colorMode).toBe('system')
   })
 
-  it('defaults font settings to following the deployment for old data', () => {
-    const settings = normalizeSettings({ enterSubmit: true })
-
-    expect(settings.uiFont).toBe('default')
-    expect(settings.uiFontName).toBe('')
-    expect(settings.monoFont).toBe('default')
-    expect(settings.monoFontName).toBe('')
-  })
-
-  it('keeps valid font settings and drops invalid ones', () => {
-    const settings = normalizeSettings({ uiFont: 'custom', uiFontName: '  Source Han Sans SC ', monoFont: 'bogus', monoFontName: 42 })
-
-    expect(settings.uiFont).toBe('custom')
-    expect(settings.uiFontName).toBe('Source Han Sans SC')
-    expect(settings.monoFont).toBe('default')
-    expect(settings.monoFontName).toBe('')
-    expect(normalizeSettings({ monoFont: 'builtin' }).monoFont).toBe('builtin')
+  it('defaults language to auto and drops invalid values', () => {
+    expect(DEFAULT_SETTINGS.language).toBe('auto')
+    expect(normalizeSettings({}).language).toBe('auto')
+    expect(normalizeSettings({ language: 'zh-CN' }).language).toBe('zh-CN')
+    expect(normalizeSettings({ language: 'en' }).language).toBe('en')
+    expect(normalizeSettings({ language: 'auto' }).language).toBe('auto')
+    expect(normalizeSettings({ language: 'ja-JP' }).language).toBe('auto')
   })
 
   it('uses API-mode specific streaming defaults and preserves partial image count', () => {
@@ -390,6 +404,26 @@ describe('model list', () => {
     const profile = normalizeApiProfile({ id: 'p1', model: 'a,b', selectedModel: 'b' })
     expect(getActiveApiProfile({ profiles: [profile], activeProfileId: 'p1' }).model).toBe('b')
   })
+
+  it('auto-selects a Gemini text model for New API images profile in hybrid Agent mode', () => {
+    const profile = normalizeApiProfile({
+      id: 'newapi-img',
+      provider: 'new-api',
+      apiMode: 'images',
+      baseUrl: 'https://example.test',
+      model: 'gpt-6.2-sol, gemini-4-hydrogen, gemini-nano-banana-3',
+      selectedModel: 'gpt-6.2-sol',
+    })
+    const hybrid = normalizeSettings({
+      profiles: [profile],
+      activeProfileId: profile.id,
+      agentApiConfigMode: 'hybrid',
+      agentTextProfileId: profile.id,
+      agentImageProfileId: profile.id,
+    })
+    expect(getAgentTextApiProfile(hybrid)?.model).toBe('gemini-4-hydrogen')
+    expect(getAgentImageApiProfile(hybrid)?.model).toBe('gemini-nano-banana-3')
+  })
 })
 
 describe('homepage model groups', () => {
@@ -436,7 +470,7 @@ describe('homepage model groups', () => {
 
     expect(active.model).toBe('m3')
     expect(getApiProfileModelGroups(settings, active.id, false)).toEqual([
-      { profileId: 'b', name: 'b', providerLabel: 'OpenAI', models: ['m2', 'm3'] },
+      { profileId: 'b', name: 'b', provider: 'openai', providerLabel: 'OpenAI', models: ['m2', 'm3'] },
     ])
   })
 
@@ -449,7 +483,7 @@ describe('homepage model groups', () => {
 
     expect(active.model).toBe('m3')
     expect(getApiProfileModelGroups(settings, active.id, false)).toEqual([
-      { profileId: 'b', name: 'b', providerLabel: 'OpenAI', models: ['m2', 'm3'] },
+      { profileId: 'b', name: 'b', provider: 'openai', providerLabel: 'OpenAI', models: ['m2', 'm3'] },
     ])
   })
 })

@@ -33,9 +33,11 @@ export function useTaskImages(task: TaskRecord | null, currentOutputImageId: str
     setImageSrcs(initial)
     for (const id of ids) {
       if (initial[id]) continue
-      ensureImageCached(id).then((url) => {
-        if (!cancelled && url) setImageSrcs((prev) => ({ ...prev, [id]: url }))
-      })
+      ensureImageCached(id)
+        .then((url) => {
+          if (!cancelled && url) setImageSrcs((prev) => ({ ...prev, [id]: url }))
+        })
+        .catch(() => {})
     }
 
     return () => {
@@ -59,28 +61,27 @@ export function useTaskImages(task: TaskRecord | null, currentOutputImageId: str
   }, [currentOutputImageId])
 
   useEffect(() => {
-    const outputImageIds = task?.outputImages ?? []
+    const outputImageIds = [...new Set(task?.outputImages ?? [])]
     if (outputImageIds.length === 0) {
       setOutputPreviewSrcs({})
       return
     }
 
     let cancelled = false
-    const setOutputImage = (imageId: string, dataUrl: string) => {
-      if (!cancelled) setOutputPreviewSrcs((prev) => ({ ...prev, [imageId]: dataUrl }))
-    }
-
+    const initial: Record<string, string> = {}
     for (const imageId of outputImageIds) {
       const cached = getCachedImage(imageId)
-      if (cached) {
-        setOutputImage(imageId, cached)
-      } else {
-        ensureImageCached(imageId)
-          .then((dataUrl) => {
-            if (dataUrl) setOutputImage(imageId, dataUrl)
-          })
-          .catch(() => {})
-      }
+      if (cached) initial[imageId] = cached
+    }
+    setOutputPreviewSrcs(initial)
+
+    for (const imageId of outputImageIds) {
+      if (initial[imageId]) continue
+      ensureImageCached(imageId)
+        .then((dataUrl) => {
+          if (!cancelled && dataUrl) setOutputPreviewSrcs((prev) => ({ ...prev, [imageId]: dataUrl }))
+        })
+        .catch(() => {})
     }
 
     return () => {
@@ -110,7 +111,7 @@ export function useTaskImages(task: TaskRecord | null, currentOutputImageId: str
     imageSrcs,
     maskTargetId,
     maskPreviewSrc,
-    previewSrc: outputPreviewSrcs[currentOutputImageId] || '',
+    previewSrc: outputPreviewSrcs[currentOutputImageId] || (currentOutputImageId ? getCachedImage(currentOutputImageId) || '' : ''),
     imageRatio: imageRatios[currentOutputImageId] || '',
     imageSize: imageSizes[currentOutputImageId] || '',
   }

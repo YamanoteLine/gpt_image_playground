@@ -36,7 +36,7 @@ afterEach(() => {
 
 describe('promptImportLink', () => {
   it('相同初始配置自动导入时保留完整本地设置', async () => {
-    const settings = normalizeSettings({ colorMode: 'dark', enterSubmit: true, uiFont: 'system' })
+    const settings = normalizeSettings({ colorMode: 'dark', enterSubmit: true })
     mockState(settings)
     promptImportLink(createProfileImportUrl('https://example.com', settings.profiles[0], undefined, SHARE_OPTIONS), true)
     await vi.waitFor(() => expect(mock.state.setSettings).toHaveBeenCalled())

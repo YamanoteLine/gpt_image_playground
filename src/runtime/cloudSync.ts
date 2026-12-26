@@ -2,12 +2,13 @@ import type { SyncConfig } from '../types'
 import { hasActiveDataOperations, runExclusiveDataOperation } from '../lib/dataOperations'
 import { endDataProgress, setDataProgressCancelable, startDataProgress, updateDataProgress, useSettingsDataTransfer } from '../lib/dataProgress'
 import { getAllAgentConversations, getAllTasks } from '../lib/db'
-import { createErrorDialog } from '../lib/errorDialog'
+import { t } from '../lib/i18n'
+import { createSettingsErrorDialog, translateSettingsMessage, translateSyncSummary } from '../lib/settingsMessages'
 import { collectReferencedImageIds } from '../lib/imageReferences'
 import { isTauri } from '../lib/platform'
 import { isPresetConfigOnlyEnabled } from '../lib/presetConfig'
 import { throwIfAborted } from '../lib/serverSentEvents'
-import { getSyncScopeKey, hasSyncContentSelected, normalizeSyncConcurrency, validateSyncConnectionConfig } from '../lib/syncConfig'
+import { getSyncScopeKey, hasSyncContentSelected, isLegacySyncScopeKey, normalizeSyncConcurrency, validateSyncConnectionConfig } from '../lib/syncConfig'
 import {
   blobHashToRemoteKey,
   gzipJson,
@@ -58,6 +59,21 @@ import { SettingsConflictError } from './dataApply'
 
 const CROSS_TAB_SYNC_LOCK_NAME = 'gpt-image-playground-cloud-sync'
 
+function isLegacyScopeMigratable(state: LocalSyncState, config: SyncConfig, scopeKey: string): boolean {
+  return state.scopeKey !== scopeKey
+    && state.remoteVaultId !== null
+    && isLegacySyncScopeKey(state.scopeKey, config)
+}
+
+async function loadSyncStateForTarget(config: SyncConfig, scopeKey: string) {
+  const stored = await loadLocalSyncState({ strict: true })
+  const canMigrateLegacyScope = isLegacyScopeMigratable(stored, config, scopeKey)
+  return {
+    localSync: canMigrateLegacyScope ? stored : resetScopeIfChanged(stored, scopeKey),
+    canMigrateLegacyScope,
+  }
+}
+
 interface CloudSyncOperationContext {
   config: SyncConfig
   storage: SyncStorage
@@ -104,11 +120,11 @@ async function runCloudSyncOperation<T>(opts: {
   const config = opts.configOverride ?? state.syncConfig
   const configError = validateSyncConnectionConfig(config) ?? opts.validateExtra?.(config) ?? null
   if (configError) {
-    if (!opts.silent) state.showToast(configError, 'error')
+    if (!opts.silent) state.showToast(translateSettingsMessage(configError), 'error')
     return opts.emptyResult
   }
   if (hasActiveDataOperations(state.tasks, state.agentConversations, state.batchProgress)) {
-    state.showToast(opts.activeTaskMessage, opts.activeTaskToastType ?? 'error')
+    state.showToast(translateSettingsMessage(opts.activeTaskMessage), opts.activeTaskToastType ?? 'error')
     return opts.emptyResult
   }
 
@@ -128,7 +144,7 @@ async function runCloudSyncOperation<T>(opts: {
       useSyncStatus.setState({ syncing: false })
     }
   }, () => {
-    if (!opts.silent) state.showToast('另一个标签页正在执行云同步操作，请稍后再试', 'info')
+    if (!opts.silent) state.showToast(t('cloudSync.anotherTabIsSyncingTryAgainShortly'), 'info')
     return opts.emptyResult
   }), () => opts.emptyResult)
 }
@@ -189,7 +205,7 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
         void navigator.storage?.persist?.().catch(() => undefined)
       }
 
-      let localSync = resetScopeIfChanged(await loadLocalSyncState({ strict: true }), scopeKey)
+      let localSync = (await loadSyncStateForTarget(config, scopeKey)).localSync
       let currentHlc = localSync.lastHlc
       const bumpHlc = () => {
         currentHlc = nextHlc(currentHlc, localSync.deviceId)
@@ -222,10 +238,15 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
         if (vaultReset) {
           localSync = resetSyncStateForScope(localSync, scopeKey)
           needFullBlobVerify = true
-        } else if (syncTasks && remoteBlobsGcAt !== null && remoteBlobsGcAt !== localSync.remoteBlobsGcAt) {
-          // 其他设备清理过云端原图，清空本机已知图片缓存并对存活引用重新校验补传
-          localSync = { ...localSync, knownRemoteBlobs: [] }
-          needFullBlobVerify = true
+        } else {
+          if (localSync.scopeKey !== scopeKey) {
+            localSync = { ...localSync, scopeKey }
+          }
+          if (syncTasks && remoteBlobsGcAt !== null && remoteBlobsGcAt !== localSync.remoteBlobsGcAt) {
+            // 其他设备清理过云端原图，清空本机已知图片缓存并对存活引用重新校验补传
+            localSync = { ...localSync, knownRemoteBlobs: [] }
+            needFullBlobVerify = true
+          }
         }
         activeVaultId = remoteVaultId
         // 仅在本次包含任务域同步时更新本机记录的云端图片清理纪元，避免只同步配置时跳过图片复核
@@ -235,7 +256,7 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
           lock: { action: 'sync' as SyncLockAction, deviceId: localSync.deviceId, lockedAt: Date.now() },
         }
       } else {
-        if (hasLocalHistory) {
+        if (hasLocalHistory || localSync.scopeKey !== scopeKey) {
           localSync = resetSyncStateForScope(localSync, scopeKey)
         }
         needFullBlobVerify = true
@@ -362,7 +383,8 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
         if (downloadedImages) summaryParts.push(`下载 ${downloadedImages} 张图片`)
         if (settingsUpdated) summaryParts.push('已更新配置')
         const hasAnySyncedChange = Boolean(outboundTaskDelta || outboundSettingsDelta || taskResult?.hasEntityChanges || settingsUpdated)
-        const summary = summaryParts.length ? summaryParts.join('，') : (hasAnySyncedChange ? '已同步变更' : '已是最新')
+        const isUpToDate = !summaryParts.length && !hasAnySyncedChange
+        const summary = summaryParts.length ? summaryParts.join('，') : (isUpToDate ? '已是最新' : '已同步变更')
 
         const nextPendingDeletes: PendingSyncDeletes = {
           tasks: syncTasks ? {} : localSync.pendingDeletes.tasks,
@@ -465,7 +487,9 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
           }
         }
 
-        useStore.getState().showToast(summary === '已是最新' ? '同步完成，当前已是最新' : `同步完成：${summary}`, 'success')
+        useStore.getState().showToast(isUpToDate
+          ? t('cloudSync.syncCompleteYouReUpToDate')
+          : t('cloudSync.syncComplete', { translateSyncSummary: translateSyncSummary(summary) }), 'success')
 
         return {
           synced: true,
@@ -481,19 +505,19 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
     },
     onError: (err, signal) => {
       if (signal.aborted) {
-        useStore.getState().showToast('已取消同步', 'info')
+        useStore.getState().showToast(t('cloudSync.syncCanceled'), 'info')
         return { ...emptyResult, canceled: true }
       }
       console.error('syncCloudData failed', err)
       if (reason === 'manual') {
-        const dialog = createErrorDialog('云同步失败', err)
+        const dialog = createSettingsErrorDialog(t('cloudSync.cloudSyncFailed'), err)
         if (syncSettingsEnabled && err instanceof SettingsConflictError) {
-          dialog.message += '\n\n如需跳过配置仅同步历史数据，可在「设置 → 云同步」中取消勾选「包含配置」。'
+          dialog.message += '\n\n' + t('cloudSync.toSyncHistoryOnlyClearIncludeConfigurations')
         }
         useStore.getState().setConfirmDialog(dialog)
       } else {
         const detail = err instanceof Error ? err.message.trim() : String(err).trim()
-        useStore.getState().showToast(detail ? `启动自动同步失败：${detail}` : '启动自动同步失败', 'error')
+        useStore.getState().showToast(detail ? t('cloudSync.startupSyncFailedWithDetail', { detail: translateSettingsMessage(detail) }) : t('cloudSync.startupSyncFailed'), 'error')
       }
       return emptyResult
     },
@@ -518,12 +542,24 @@ export async function cleanupUnusedCloudImages(
     progressTitle: '正在清理云端图片',
     activeTaskMessage: '有任务正在进行，完成或停止后再清理云端图片',
     emptyResult: { cleaned: false, deletedCount: 0 },
-    run: async ({ storage, concurrency, scopeKey, signal }) => {
-      const localSync = resetScopeIfChanged(await loadLocalSyncState({ strict: true }), scopeKey)
+    run: async ({ config, storage, concurrency, scopeKey, signal }) => {
+      const loaded = await loadSyncStateForTarget(config, scopeKey)
+      let localSync = loaded.localSync
+      const canMigrateLegacyScope = loaded.canMigrateLegacyScope
 
       updateDataProgress('检查云端版本')
       const remoteMeta = await readRemoteMeta(storage, signal)
       assertNotLockedByOther(remoteMeta, localSync.deviceId)
+      const remoteVaultId = typeof remoteMeta?.vaultId === 'string' && remoteMeta.vaultId ? remoteMeta.vaultId : null
+      const isVaultMatched = remoteMeta !== null
+        && remoteMeta.lock?.action !== 'clear'
+        && (
+          (localSync.remoteVaultId !== null && localSync.remoteVaultId === remoteVaultId)
+          || (!canMigrateLegacyScope && localSync.remoteVaultId === null && remoteVaultId === null)
+        )
+      if (!isVaultMatched) {
+        localSync = resetSyncStateForScope(localSync, scopeKey)
+      }
 
       let lockedMeta: SyncMetaFile | null = null
       if (remoteMeta) {
@@ -537,7 +573,6 @@ export async function cleanupUnusedCloudImages(
       const attemptedHashes = new Set<string>()
       try {
         updateDataProgress('扫描云端记录')
-        const remoteVaultId = typeof remoteMeta?.vaultId === 'string' && remoteMeta.vaultId ? remoteMeta.vaultId : null
         const pull = await pullRemoteDomain(storage, 'tasks', new Set(), new Set(), signal, remoteVaultId)
         throwIfAborted(signal)
 
@@ -576,7 +611,7 @@ export async function cleanupUnusedCloudImages(
         })
 
         if (!unusedKeys.length) {
-          useStore.getState().showToast('云端没有可清理的未引用图片', 'info')
+          useStore.getState().showToast(t('cloudSync.noUnreferencedCloudImagesToCleanUp'), 'info')
           return { cleaned: true, deletedCount: 0 }
         }
 
@@ -594,12 +629,18 @@ export async function cleanupUnusedCloudImages(
           await releaseRemoteMetaLock(storage, lockedMeta, nextBlobsGcAt, '释放清理锁失败')
         }
         // 仅移除本次删掉的图片哈希，不推进本机 remoteBlobsGcAt，避免落后于他端清理的设备跳过全量复核
-        if (attemptedHashes.size > 0) {
+        if (attemptedHashes.size > 0 && isVaultMatched) {
           try {
             const latestLocal = await loadLocalSyncState({ strict: true })
-            if (latestLocal.scopeKey === scopeKey) {
+            const latestMatchesScope = latestLocal.scopeKey === scopeKey
+              || isLegacyScopeMigratable(latestLocal, config, scopeKey)
+            const latestMatchesVault = remoteVaultId !== null
+              ? latestLocal.remoteVaultId === remoteVaultId
+              : latestLocal.remoteVaultId === null
+            if (latestMatchesScope && latestMatchesVault) {
               await saveLocalSyncState({
                 ...latestLocal,
+                scopeKey,
                 knownRemoteBlobs: latestLocal.knownRemoteBlobs.filter((hash) => !attemptedHashes.has(hash.toLowerCase())),
               })
             }
@@ -609,19 +650,19 @@ export async function cleanupUnusedCloudImages(
         }
       }
 
-      useStore.getState().showToast(`已清理 ${deletedCount} 个云端未引用图片文件`, 'success')
+      useStore.getState().showToast(t('cloudSync.removedUnreferencedCloudImageFiles', { count: deletedCount }), 'success')
       return { cleaned: true, deletedCount }
     },
     onError: (err, signal) => {
       if (signal.aborted) {
         useStore.getState().showToast(
-          deletedCount > 0 ? `已取消清理云端图片（已删除 ${deletedCount} 个文件）` : '已取消清理云端图片',
+          deletedCount > 0 ? t('cloudSync.cloudImageCleanupCanceledRemovedFiles', { count: deletedCount }) : t('cloudSync.cloudImageCleanupCanceled'),
           'info',
         )
         return { cleaned: false, deletedCount, canceled: true }
       }
       console.error('cleanupUnusedCloudImages failed', err)
-      useStore.getState().setConfirmDialog(createErrorDialog('清理云端图片失败', err))
+      useStore.getState().setConfirmDialog(createSettingsErrorDialog(t('cloudSync.couldNotCleanUpCloudImages'), err))
       return { cleaned: false, deletedCount }
     },
   })
@@ -726,21 +767,21 @@ export async function clearCloudSyncData(
         }
       }
 
-      useStore.getState().showToast(deletedFiles ? `已清空云端数据（共删除 ${deletedFiles} 个文件）` : '云端当前没有同步数据', 'success')
+      useStore.getState().showToast(deletedFiles ? t('cloudSync.cloudDataClearedRemovedFiles', { count: deletedFiles }) : t('cloudSync.noSyncedDataInCloudStorage'), 'success')
       return { cleared: true, deletedFiles }
     },
     onError: (err, signal) => {
       if (signal.aborted) {
         useStore.getState().showToast(
-          deletedFiles > 0 ? `已取消清空云端数据（已删除 ${deletedFiles} 个文件，建议重新执行清空）` : '已取消清空云端数据',
+          deletedFiles > 0 ? t('cloudSync.cloudDataClearingCanceledAfterRemovingFiles', { count: deletedFiles }) : t('cloudSync.cloudDataClearingCanceled'),
           'info',
         )
         return { cleared: false, deletedFiles, canceled: true }
       }
       console.error('clearCloudSyncData failed', err)
-      const dialog = createErrorDialog('清空云端数据失败', err)
+      const dialog = createSettingsErrorDialog(t('cloudSync.couldNotClearCloudData'), err)
       if (deletedFiles > 0) {
-        dialog.message += `\n\n已有 ${deletedFiles} 个云端文件被删除，建议重新执行清空。`
+        dialog.message += '\n\n' + t('cloudSync.removedCloudFilesRunTheOperationAgain', { count: deletedFiles })
       }
       useStore.getState().setConfirmDialog(dialog)
       return { cleared: false, deletedFiles }

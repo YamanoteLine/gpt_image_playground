@@ -1,156 +1,157 @@
+import { unzlibSync } from 'fflate'
+
 const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10]
 const XMP_KEYWORD = 'XML:com.adobe.xmp'
-const DC_NAMESPACE = 'http://purl.org/dc/elements/1.1/'
-const RDF_NAMESPACE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#'
-const XMP_NAMESPACE = 'http://ns.adobe.com/xap/1.0/'
-
-export interface ImageTextMetadata {
-  keyword: string
-  value: string
-}
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
 
 export interface ImageMetadata {
-  format: 'PNG' | 'other'
-  width: number | null
-  height: number | null
-  bitDepth: number | null
-  colorType: number | null
-  prompt: string | null
-  title: string | null
-  creator: string | null
-  createdAt: string | null
-  creatorTool: string | null
-  textEntries: ImageTextMetadata[]
+  format: string
+  width?: number
+  height?: number
+  prompt: string
+  fields: { name: string; value: string }[]
 }
 
-function findNull(bytes: Uint8Array, start: number) {
-  const end = bytes.indexOf(0, start)
-  return end < 0 ? bytes.length : end
+export function isPng(bytes: Uint8Array) {
+  return PNG_SIGNATURE.every((value, idx) => bytes[idx] === value)
 }
 
-function decodeText(bytes: Uint8Array) {
-  return new TextDecoder('utf-8').decode(bytes)
-}
-
-async function inflate(bytes: Uint8Array) {
-  if (typeof DecompressionStream === 'undefined') return null
-  try {
-    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'))
-    return new Uint8Array(await new Response(stream).arrayBuffer())
-  } catch {
-    return null
+function readPngChunks(bytes: Uint8Array) {
+  if (!isPng(bytes)) throw new Error('Invalid PNG signature')
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const chunks: { type: string; start: number; end: number; data: Uint8Array }[] = []
+  let offset = 8
+  while (offset + 12 <= bytes.length) {
+    const length = view.getUint32(offset)
+    const end = offset + length + 12
+    if (end > bytes.length) throw new Error('Invalid PNG chunk length')
+    const type = decoder.decode(bytes.subarray(offset + 4, offset + 8))
+    chunks.push({ type, start: offset, end, data: bytes.subarray(offset + 8, offset + 8 + length) })
+    offset = end
+    if (type === 'IEND') return chunks
   }
+  throw new Error('Missing PNG IEND chunk')
 }
 
-async function readPngText(type: string, data: Uint8Array) {
-  const keywordEnd = findNull(data, 0)
-  if (keywordEnd === data.length) return null
-  const keyword = new TextDecoder('latin1').decode(data.subarray(0, keywordEnd))
-
-  if (type === 'tEXt') {
-    return { keyword, value: new TextDecoder('latin1').decode(data.subarray(keywordEnd + 1)) }
+export function writePngPrompt(bytes: Uint8Array, prompt: string) {
+  const chunks = readPngChunks(bytes)
+  const escaped = prompt.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;')
+  const xml = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:gip="https://gpt-image-playground.app/ns/1.0/"><gip:Prompt>' + escaped + '</gip:Prompt><dc:description><rdf:Alt><rdf:li xml:lang="x-default">' + escaped + '</rdf:li></rdf:Alt></dc:description></rdf:Description></rdf:RDF></x:xmpmeta>'
+  const data = encoder.encode(XMP_KEYWORD + '\0\0\0\0\0' + xml)
+  const chunk = new Uint8Array(data.length + 12)
+  const view = new DataView(chunk.buffer)
+  view.setUint32(0, data.length)
+  chunk.set(encoder.encode('iTXt'), 4)
+  chunk.set(data, 8)
+  let crc = 0xffffffff
+  for (const byte of chunk.subarray(4, chunk.length - 4)) {
+    crc ^= byte
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0)
   }
-
-  if (type === 'zTXt') {
-    if (keywordEnd + 2 >= data.length || data[keywordEnd + 1] !== 0) return null
-    const value = await inflate(data.subarray(keywordEnd + 2))
-    return value ? { keyword, value: new TextDecoder('latin1').decode(value) } : null
-  }
-
-  let offset = keywordEnd + 1
-  if (offset + 2 > data.length) return null
-  const compressed = data[offset] === 1
-  offset += 2
-  const languageEnd = findNull(data, offset)
-  if (languageEnd === data.length) return null
-  offset = languageEnd + 1
-  const translatedEnd = findNull(data, offset)
-  if (translatedEnd === data.length) return null
-  offset = translatedEnd + 1
-  const text = compressed ? await inflate(data.subarray(offset)) : data.subarray(offset)
-  if (!text) return null
-  return { keyword, value: decodeText(text) }
-}
-
-function getXmpValue(xml: Document, namespace: string, name: string, preserveWhitespace = false) {
-  const property = xml.getElementsByTagNameNS(namespace, name)[0]
-  if (!property) return null
-  const items = property.getElementsByTagNameNS(RDF_NAMESPACE, 'li')
-  const readValue = (element: Element) => {
-    const value = element.textContent ?? ''
-    return value.trim() ? (preserveWhitespace ? value : value.trim()) : null
-  }
-  if (!items.length) return readValue(property)
-  const values = Array.from(items)
-  const defaultValue = values.find((item) => item.getAttributeNS('http://www.w3.org/XML/1998/namespace', 'lang') === 'x-default')
-  return (defaultValue && readValue(defaultValue)) || readValue(values[0])
-}
-
-function parseXmp(packet: string) {
-  try {
-    const xml = new DOMParser().parseFromString(packet, 'application/xml')
-    if (xml.getElementsByTagName('parsererror').length) return null
-    return {
-      // Prompt 可能包含有意义的首尾空格或换行，必须原样返回以便复制。
-      prompt: getXmpValue(xml, DC_NAMESPACE, 'description', true),
-      title: getXmpValue(xml, DC_NAMESPACE, 'title'),
-      creator: getXmpValue(xml, DC_NAMESPACE, 'creator'),
-      createdAt: getXmpValue(xml, XMP_NAMESPACE, 'CreateDate'),
-      creatorTool: getXmpValue(xml, XMP_NAMESPACE, 'CreatorTool'),
+  view.setUint32(chunk.length - 4, (crc ^ 0xffffffff) >>> 0)
+  const retained = chunks.filter((item) => !(item.type === 'iTXt' && decoder.decode(item.data.subarray(0, item.data.indexOf(0))) === XMP_KEYWORD))
+  const output = new Uint8Array(8 + chunk.length + retained.reduce((size, item) => size + item.end - item.start, 0))
+  output.set(bytes.subarray(0, 8))
+  let offset = 8
+  for (const item of retained) {
+    if (item.type === 'IEND') {
+      output.set(chunk, offset)
+      offset += chunk.length
     }
-  } catch {
-    return null
+    output.set(bytes.subarray(item.start, item.end), offset)
+    offset += item.end - item.start
   }
+  return output
 }
 
-/** 只读取 PNG 块头和文本块，跳过图像像素数据。 */
-export async function readImageMetadata(file: Blob): Promise<ImageMetadata> {
-  const empty: ImageMetadata = {
-    format: 'other', width: null, height: null, bitDepth: null, colorType: null,
-    prompt: null, title: null, creator: null, createdAt: null, creatorTool: null, textEntries: [],
+function readXmpPrompt(xml: string) {
+  const decodeXml = (value: string) => value.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&')
+  if (typeof DOMParser === 'undefined') {
+    const match = xml.match(/<gip:Prompt(?:\s[^>]*)?>([\s\S]*?)<\/gip:Prompt>/)
+      ?? xml.match(/<rdf:li(?:\s[^>]*)?>([\s\S]*?)<\/rdf:li>/)
+    return match ? decodeXml(match[1]) : ''
   }
-  if (file.size < PNG_SIGNATURE.length) return empty
+  const doc = new DOMParser().parseFromString(xml, 'application/xml')
+  if (doc.getElementsByTagName('parsererror').length) return ''
+  const own = doc.getElementsByTagNameNS('https://gpt-image-playground.app/ns/1.0/', 'Prompt')[0]
+  if (own) return own.textContent ?? ''
+  const description = doc.getElementsByTagNameNS('http://purl.org/dc/elements/1.1/', 'description')[0]
+  return description?.getElementsByTagNameNS('http://www.w3.org/1999/02/22-rdf-syntax-ns#', 'li')[0]?.textContent ?? description?.textContent ?? ''
+}
 
-  const signature = new Uint8Array(await file.slice(0, PNG_SIGNATURE.length).arrayBuffer())
-  if (!PNG_SIGNATURE.every((byte, index) => signature[index] === byte)) return empty
-
-  const metadata: ImageMetadata = { ...empty, format: 'PNG' }
-  let offset = PNG_SIGNATURE.length
-  let foundEnd = false
-  while (offset + 12 <= file.size) {
-    const header = new Uint8Array(await file.slice(offset, offset + 8).arrayBuffer())
-    const length = new DataView(header.buffer, header.byteOffset, header.byteLength).getUint32(0)
-    const type = String.fromCharCode(...header.subarray(4, 8))
-    const dataStart = offset + 8
-    const dataEnd = dataStart + length
-    if (dataEnd + 4 > file.size) throw new Error('PNG 文件数据不完整')
-
-    if (type === 'IHDR') {
-      if (length !== 13) throw new Error('PNG 图像头格式无效')
-      const data = new Uint8Array(await file.slice(dataStart, dataEnd).arrayBuffer())
-      const view = new DataView(data.buffer, data.byteOffset, data.byteLength)
-      metadata.width = view.getUint32(0)
-      metadata.height = view.getUint32(4)
-      metadata.bitDepth = data[8]
-      metadata.colorType = data[9]
-    } else if (type === 'iTXt' || type === 'tEXt' || type === 'zTXt') {
-      const data = new Uint8Array(await file.slice(dataStart, dataEnd).arrayBuffer())
-      const entry = await readPngText(type, data)
-      if (entry?.keyword === XMP_KEYWORD) {
-        const xmp = parseXmp(entry.value)
-        if (xmp) Object.assign(metadata, xmp)
-      } else if (entry) {
-        metadata.textEntries.push(entry)
+export function readImageMetadata(bytes: Uint8Array, mime = ''): ImageMetadata {
+  const result: ImageMetadata = { format: mime || 'Unknown', prompt: '', fields: [] }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const addXmp = (xml: string) => {
+    result.fields.push({ name: 'XMP', value: xml })
+    result.prompt = readXmpPrompt(xml) || result.prompt
+  }
+  if (isPng(bytes)) {
+    result.format = 'PNG'
+    for (const chunk of readPngChunks(bytes)) {
+      if (chunk.type === 'IHDR' && chunk.data.length === 13) {
+        result.width = view.getUint32(chunk.start + 8)
+        result.height = view.getUint32(chunk.start + 12)
+      }
+      if (!['iTXt', 'tEXt', 'zTXt'].includes(chunk.type)) continue
+      const end = chunk.data.indexOf(0)
+      if (end < 1) continue
+      const name = new TextDecoder('iso-8859-1').decode(chunk.data.subarray(0, end))
+      try {
+        let text: string
+        if (chunk.type === 'iTXt') {
+          const languageEnd = chunk.data.indexOf(0, end + 3)
+          const translatedEnd = chunk.data.indexOf(0, languageEnd + 1)
+          if (languageEnd < 0 || translatedEnd < 0) continue
+          const data = chunk.data.subarray(translatedEnd + 1)
+          text = decoder.decode(chunk.data[end + 1] === 1 ? unzlibSync(data) : data)
+        } else {
+          const data = chunk.data.subarray(end + (chunk.type === 'zTXt' ? 2 : 1))
+          text = new TextDecoder('iso-8859-1').decode(chunk.type === 'zTXt' ? unzlibSync(data) : data)
+        }
+        if (name === XMP_KEYWORD) addXmp(text)
+        else result.fields.push({ name, value: text })
+      } catch (err) {
+        console.warn('无法解码图像文本元数据', err)
       }
     }
-
-    offset = dataEnd + 4
-    if (type === 'IEND') {
-      foundEnd = true
-      break
+    return result
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    result.format = 'JPEG'
+    let offset = 2
+    while (offset + 4 <= bytes.length) {
+      if (bytes[offset] !== 0xff) break
+      const marker = bytes[offset + 1]
+      if (marker === 0xda || marker === 0xd9) break
+      const length = view.getUint16(offset + 2)
+      if (length < 2 || offset + length + 2 > bytes.length) break
+      const data = bytes.subarray(offset + 4, offset + 2 + length)
+      if (marker === 0xe1) {
+        const prefix = decoder.decode(data.subarray(0, 29))
+        if (prefix === 'http://ns.adobe.com/xap/1.0/\0') addXmp(decoder.decode(data.subarray(29)))
+        else if (decoder.decode(data.subarray(0, 6)) === 'Exif\0\0') result.fields.push({ name: 'EXIF', value: decoder.decode(data).replace(/[\u0000-\u001f]/g, ' ').trim() })
+      }
+      if (marker === 0xfe) result.fields.push({ name: 'Comment', value: decoder.decode(data) })
+      if ([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf].includes(marker) && data.length >= 5) {
+        result.height = view.getUint16(offset + 5)
+        result.width = view.getUint16(offset + 7)
+      }
+      offset += length + 2
+    }
+    return result
+  }
+  if (decoder.decode(bytes.subarray(0, 4)) === 'RIFF' && decoder.decode(bytes.subarray(8, 12)) === 'WEBP') {
+    result.format = 'WebP'
+    let offset = 12
+    while (offset + 8 <= bytes.length) {
+      const type = decoder.decode(bytes.subarray(offset, offset + 4))
+      const length = view.getUint32(offset + 4, true)
+      if (offset + 8 + length > bytes.length) break
+      if (type === 'XMP ') addXmp(decoder.decode(bytes.subarray(offset + 8, offset + 8 + length)))
+      offset += 8 + length + (length % 2)
     }
   }
-
-  if (!foundEnd) throw new Error('PNG 文件缺少结束标记')
-  return metadata
+  return result
 }

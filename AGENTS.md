@@ -6,18 +6,18 @@
 
 - React 19 + Vite + TypeScript 前端应用，使用 Zustand 状态管理、Tailwind CSS 样式。
 - 源码在 `src/`，构建产物由 Vite 生成，不要手动编辑 `dist/`。
-- 包管理器为 npm（有 `package-lock.json`），不要使用 yarn 或 pnpm。
+- 包管理器为 pnpm，锁文件为 `pnpm-lock.yaml`。
 
 ## 常用命令
 
 | 操作 | 命令 |
 |------|------|
-| 安装依赖 | `npm install` |
-| 开发服务器 | `npm run dev` |
-| 构建 | `npm run build` |
-| 运行测试 | `npm test` |
-| 监听测试 | `npm run test:watch` |
-| 生成第三方许可清单（需要先安装 cargo-about：`cargo install cargo-about --version 0.9.2 --locked --features cli`） | `npm run notices` |
+| 安装依赖 | `pnpm install` |
+| 开发服务器 | `pnpm run dev` |
+| 构建 | `pnpm run build` |
+| 运行测试 | `pnpm test` |
+| 监听测试 | `pnpm run test:watch` |
+| 生成第三方许可清单（需要先安装 cargo-about：`cargo install cargo-about --version 0.9.2 --locked --features cli`） | `pnpm run notices` |
 
 - 测试使用 Vitest，已有多个 `*.test.ts` 文件。
 - 不要新增 lint/formatter 配置文件，除非明确要求。
@@ -203,20 +203,20 @@ else params = baseParams
     - 每项使用 `- ` 开头（子条目缩进两个空格 `  - `），以完整英文句子概括并保留句末句点；相关编号放在条目末尾，格式为 `(PR #42)` 或 `(Issue #42)`（有子条目时只标在主条目末尾）。
 - 提升版本号时必须同步更新以下位置：
   - `package.json` 的 `version`。
-  - `package-lock.json` 顶层及根包的 `version`。
+  - `pnpm-lock.yaml`（依赖有变化时运行 `pnpm install` 同步）。
   - `public/sw.js` 的 `CACHE_NAME` 版本，确保旧缓存能够在 Service Worker 激活时清理。
   - `RELEASE.md` 中英文标题中的版本号和日期。
   - `src-tauri/Cargo.toml` 的 `version`，以及 `src-tauri/Cargo.lock` 中 `gpt-image-playground` 包的 `version`（`tauri.conf.json` 直接引用 `package.json`，无需修改）。
 - 客户端更新包由 `tauri build` 用私钥签名（`TAURI_SIGNING_PRIVATE_KEY`，私钥设有密码，需同时提供 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`；GitHub Secrets 中两者都要设置，本机打包时以环境变量传入，密码不得写进任何文件或提交），发布的 Release 中必须包含安装包、对应的 `.sig` 和 `latest.json`，否则客户端的应用内更新会提示找不到更新包；私钥不得提交进仓库。
 - 推送 `v版本号` tag 会触发 `.github/workflows/tauri-release.yml`（只由推送 tag 触发，不提供为已有 tag 手动重新构建的入口；已发布版本有问题时发布新版本修复）：校验 tag 与 `package.json`、`Cargo.toml` 的版本一致，在 Windows 上构建 NSIS 安装包，并把安装包、`.sig` 和 `latest.json` 上传到该 tag 的 Release。工作流最后用 `gh release edit` 把 Release 的标题设为 tag、正文设为 `RELEASE.md` 中对应版本的段落，并设为正式版（非草稿、非预发布）；手动创建的 Release 也会被覆盖。因此先在 `RELEASE.md` 写好该版本再打 tag，正文以 `RELEASE.md` 为准；不要预先手动创建草稿 Release（tauri-action 查找已有 Release 时不匹配草稿，会另建一个），之后也不要把 Release 改为草稿或预发布，否则客户端的更新地址（`releases/latest/download/latest.json`）找不到它。
 - 网页版部署（`deploy.yml` 的 GitHub Pages 和 `vercel-tag-deploy.yml` 的 Vercel）和 Docker 镜像构建（`docker.yml`）在配置了签名私钥的仓库中由该工作流成功后触发，确保它们上线时客户端 Release 已存在；未配置签名私钥时客户端构建跳过，推送 tag 后直接部署。
-- 修改 `src-tauri/windows/installer.nsi`（基于 Tauri 内置模板的自定义 NSIS 模板）或升级 `@tauri-apps/cli` 时，需对照新版内置模板同步，并在本机用 `npm run tauri:build` 构建后实测安装、覆盖安装和卸载。
+- 修改 `src-tauri/windows/installer.nsi`（基于 Tauri 内置模板的自定义 NSIS 模板）或升级 `@tauri-apps/cli` 时，需对照新版内置模板同步，并在本机用 `pnpm run tauri:build` 构建后实测安装、覆盖安装和卸载。
 - 更新后全局搜索旧版本号，确认没有遗漏仍需同步的位置；历史发布记录中的旧版本号不需要修改。
-- 发布前运行 `npm run build` 和 `npm test`，并复查最终差异。
+- 发布前运行 `pnpm run build` 和 `pnpm test`，并复查最终差异。
 
 ## 架构约束
 
-- **依赖协议**：只引入 MIT、Apache 2.0、BSD、ISC、Zlib、公有领域等宽松协议的依赖，**不引入 GPL / AGPL / LGPL**。新增依赖前先确认协议；第三方许可清单 `src/assets/third-party-notices.txt` 是提交进仓库的生成文件，在 **「设置 → 关于 → 第三方许可」** 中显示（Web 版与客户端相同），Rust 或前端依赖变化后运行 `npm run notices` 重新生成并一起提交；Rust 依赖中出现新的宽松协议时先确认，再加入 `src-tauri/about.toml` 的 `accepted`；npm 包中没有许可文件时生成会失败，需从上游仓库对应版本取许可原文放进 `third-party-licenses/npm/`。Tauri 等带进来的 MPL-2.0 间接依赖（未修改）可以接受，许可清单中注明其源码位置。
+- **依赖协议**：只引入 MIT、Apache 2.0、BSD、ISC、Zlib、公有领域等宽松协议的依赖，**不引入 GPL / AGPL / LGPL**。新增依赖前先确认协议；第三方许可清单 `src/assets/third-party-notices.txt` 是提交进仓库的生成文件，在 **「设置 → 关于 → 第三方许可」** 中显示（Web 版与客户端相同），Rust 或前端依赖变化后运行 `pnpm run notices` 重新生成并一起提交；Rust 依赖中出现新的宽松协议时先确认，再加入 `src-tauri/about.toml` 的 `accepted`；npm 包中没有许可文件时生成会失败，需从上游仓库对应版本取许可原文放进 `third-party-licenses/npm/`。Tauri 等带进来的 MPL-2.0 间接依赖（未修改）可以接受，许可清单中注明其源码位置。
 - 新增纯函数优先放在 `src/lib/`，任务执行和恢复逻辑放在 `src/runtime/`。
 - 避免在多处重复定义相同工具函数（如 `blobToDataUrl`），优先复用 `src/lib/` 中已有导出。
 - 新增较大功能时，优先拆成独立模块（lib 函数 + hook + 组件），而非全部塞进现有大文件。
@@ -230,4 +230,4 @@ else params = baseParams
   - 新增 state 字段时，考虑是否需要持久化以及升级路径。
 - `src/providers/profileConfig.ts` 包含多供应商配置，修改时注意向后兼容。
 - `src/lib/db.ts` 是 IndexedDB 封装层，修改 schema 时需升级 `DB_VERSION` 并处理 `onupgradeneeded`。
-- 修改完成后优先运行 `npm run build` 验证编译，再运行 `npm test` 验证测试；依赖有变化时运行 `npm run notices`。
+- 修改完成后优先运行 `pnpm run build` 验证编译，再运行 `pnpm test` 验证测试；依赖有变化时运行 `pnpm run notices`。

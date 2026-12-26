@@ -33,7 +33,7 @@ describe('轻量任务档案导出', () => {
   afterEach(() => vi.unstubAllGlobals())
 
   it('保存完整任务时间和 Prompt，标记缺失图像且不导出远程图片链接', async () => {
-    const { blob } = await buildTaskArchive([task({ retryFailureCount: 2 })], { exportedAt: 1_700_000_020_000 })
+    const { blob } = await buildTaskArchive([task({ autoRetryFailures: 2 })], { exportedAt: 1_700_000_020_000 })
     const files = unzipSync(new Uint8Array(await blob.arrayBuffer()))
     const manifest = JSON.parse(strFromU8(files['manifest.json']))
     const html = strFromU8(files['index.html'])
@@ -81,13 +81,13 @@ describe('轻量任务档案导出', () => {
 
   it('统计同一完整 Prompt 的成功率，并纳入被自动重试覆盖的失败次数', async () => {
     const { blob } = await buildTaskArchive([
-      task({ id: 'success', prompt: '同一个提示词', status: 'done', retrySuccessCount: 1, retryFailureCount: 2, error: null }),
-      task({ id: 'failure', prompt: '同一个提示词', status: 'error', retryFailureCount: 1, error: '接口失败' }),
+      task({ id: 'success', prompt: '同一个提示词', status: 'done', autoRetryFailures: 2, error: null }),
+      task({ id: 'failure', prompt: '同一个提示词', status: 'error', autoRetryFailures: 1, error: '接口失败' }),
     ])
     const files = unzipSync(new Uint8Array(await blob.arrayBuffer()))
     const html = strFromU8(files['index.html'])
 
-    expect(html).toContain('成功 2 · 失败 4')
+    expect(html).toContain("'成功 '+stats.successes+' · 失败 '+stats.failures")
     expect(html).toContain('提示词成功率')
     expect(html).toContain('retryFailureCount')
   })

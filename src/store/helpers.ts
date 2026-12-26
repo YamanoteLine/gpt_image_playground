@@ -1,37 +1,27 @@
 import type { ApiMode, ApiProfile, AppSettings, TaskRecord } from '../types'
 import { DEFAULT_SETTINGS, getActiveApiProfile, normalizeSettings } from './settingsSchema'
-import { getImageModelFamily, supportsResponsesApi } from '../domain/image/modelCatalog'
+import { getImageModelFamily, supportsResponsesApi, usesNativeGeminiTextApi } from '../domain/image/modelCatalog'
 import { isNetworkRecoverableError } from '../providers/httpTemplate'
 import { getProfileById } from '../providers/profileConfig'
 import { getTaskPromptText } from '../lib/promptImageMentions'
 import { storeImage, storeImageWithSize } from '../lib/db'
 import { showBrowserNotification } from '../lib/browserNotification'
 import { cacheImage } from '../lib/imageCache'
-import { normalizeFavoritePatch } from '../lib/favoriteState'
+import { t, translateMessage } from '../lib/i18n'
+import { getApiProfileDisplayName } from '../lib/profileDisplay'
+import { ALL_FAVORITES_COLLECTION_ID, getTaskFavoriteCollectionIds, normalizeFavoritePatch } from '../lib/favoriteState'
 import type { CallApiResult } from '../providers/imagePipeline'
 import type { AgentApiResultImage } from '../lib/agentApi'
 import { removeKeyedBackgroundFromDataUrl } from '../lib/transparentImage'
-import { getGalleryResultFields, deriveAgentImageActualParams, normalizeTaskAsyncJob, getTaskLifecycle, isGalleryTask } from '../lib/taskState'
+import { getGalleryResultFields, deriveAgentImageActualParams, getGeneratedImageCount, getTaskLifecycle } from '../lib/taskState'
 import { getReferencedImageIds } from '../lib/imageReferences'
 import { FetchConnectError, isTauri } from '../lib/platform'
 import { isPrivacyHiddenTask } from '../lib/privacyMode'
 import {
   activeBatch, deleteStoredImage,
-  isAgentTask, useStore, type AppState,
+  countSuccessfulOutputImages, isAgentTask, SUPPORT_PROMPT_IMAGE_THRESHOLD, useStore, type AppState,
 } from './state'
 import { putTask } from './persistence'
-import { notifyGalleryTaskViewed } from '../lib/galleryTaskViewed'
-
-let finalGalleryTaskFailureHandler: ((taskId: string) => void) | null = null
-
-export function setFinalGalleryTaskFailureHandler(handler: ((taskId: string) => void) | null) {
-  finalGalleryTaskFailureHandler = handler
-}
-
-export function scheduleAutomaticGalleryTaskRetry(taskId: string) {
-  const task = useStore.getState().tasks.find((item) => item.id === taskId)
-  if (task && isGalleryTask(task)) finalGalleryTaskFailureHandler?.(taskId)
-}
 
 const TIMEOUT_STREAMING_HINT = '也可尝试打开「流式传输」，并提高「请求中间步骤图像数」来维持连接。'
 const TIMEOUT_PARTIAL_IMAGES_ZERO_HINT = '官方流式接口不发送心跳，当前「请求中间步骤图像数」为 0，连接可能因无数据传输而断开。建议提高到 2 或 3。'
@@ -40,7 +30,7 @@ const TIMEOUT_PARTIAL_IMAGES_LOW_HINT = '也可尝试提高「请求中间步骤
 export type TimeoutStreamingHintProfile = Pick<ApiProfile, 'provider' | 'model' | 'apiMode' | 'streamImages' | 'streamPartialImages'>
 
 function getTimeoutStreamingHint(profile?: TimeoutStreamingHintProfile | null) {
-  if (!profile || !supportsResponsesApi(profile.provider) || getImageModelFamily(profile)) return ''
+  if (!profile || !supportsResponsesApi(profile.provider) || getImageModelFamily(profile) || usesNativeGeminiTextApi(profile)) return ''
   const partialImages = profile.streamPartialImages ?? DEFAULT_SETTINGS.streamPartialImages ?? 0
   if (profile.streamImages !== true) return TIMEOUT_STREAMING_HINT
   if (partialImages === 0) return TIMEOUT_PARTIAL_IMAGES_ZERO_HINT
@@ -70,7 +60,46 @@ export function isConversationHiddenByPrivacyMode(conversationId: string) {
 export function showTaskFailureNotification(task: TaskRecord) {
   // Agent 任务由所在回合统一通知，批量任务在整批结束时汇总失败数量
   if (isAgentTask(task) || activeBatch?.taskIds.has(task.id) || isTaskHiddenByPrivacyMode(task)) return
-  showTaskCompletionNotification('图像生成失败', '请回到应用查看详情。', 'task-failure')
+  showTaskCompletionNotification(t('helpers.imageGenerationFailed'), t('common.openTheAppForDetails'), 'task-failure')
+}
+
+export function skipSupportPromptForImportedData(tasks: TaskRecord[]) {
+  const count = countSuccessfulOutputImages(tasks)
+  useStore.setState((state) => {
+    if (state.supportPromptDismissed) return {}
+    if (count <= SUPPORT_PROMPT_IMAGE_THRESHOLD) {
+      return { supportPromptSkippedForImportedData: false }
+    }
+    if (state.supportPromptOpen) return {}
+    return { supportPromptSkippedForImportedData: true }
+  })
+}
+
+export function showSupportPromptForExistingLocalData(tasks: TaskRecord[]) {
+  const count = countSuccessfulOutputImages(tasks)
+  useStore.setState((state) => {
+    if (state.supportPromptDismissed || state.supportPromptOpen) return {}
+    if (count <= SUPPORT_PROMPT_IMAGE_THRESHOLD) {
+      return { supportPromptSkippedForImportedData: false }
+    }
+    if (state.supportPromptSkippedForImportedData) return {}
+    return { supportPromptOpen: true }
+  })
+}
+
+function maybeOpenSupportPrompt(previousTasks: TaskRecord[], nextTasks: TaskRecord[], taskId: string) {
+  const state = useStore.getState()
+  if (state.supportPromptDismissed || state.supportPromptOpen || state.supportPromptSkippedForImportedData) return
+
+  const previousTask = previousTasks.find((task) => task.id === taskId)
+  const nextTask = nextTasks.find((task) => task.id === taskId)
+  if (!nextTask || previousTask?.status === 'done' || nextTask.status !== 'done' || getGeneratedImageCount(nextTask) === 0) return
+
+  const previousCount = countSuccessfulOutputImages(previousTasks)
+  const nextCount = countSuccessfulOutputImages(nextTasks)
+  if (previousCount <= SUPPORT_PROMPT_IMAGE_THRESHOLD && nextCount > SUPPORT_PROMPT_IMAGE_THRESHOLD) {
+    useStore.setState({ supportPromptOpen: true })
+  }
 }
 
 export function getCodexCliPromptKey(settings: AppSettings): string {
@@ -99,19 +128,46 @@ export function taskMatchesSearchQuery(task: TaskRecord, query: string) {
   return prompt.includes(q) || paramStr.includes(q) || errorStr.includes(q)
 }
 
+export type GalleryTaskFilterState = Pick<
+  AppState,
+  'tasks' | 'privacyMode' | 'searchQuery' | 'filterStatus' | 'filterFavorite' | 'activeFavoriteCollectionId' | 'defaultFavoriteCollectionId'
+>
+
+export function getFilteredGalleryTasks(state: GalleryTaskFilterState): TaskRecord[] {
+  const q = state.searchQuery.trim().toLowerCase()
+  const visible = state.privacyMode
+    ? state.tasks.filter((task) => !isPrivacyHiddenTask(state.privacyMode, task))
+    : state.tasks
+
+  return visible
+    .filter((task) => {
+      if (state.filterFavorite) {
+        if (!task.isFavorite) return false
+        if (
+          state.activeFavoriteCollectionId
+          && state.activeFavoriteCollectionId !== ALL_FAVORITES_COLLECTION_ID
+          && !getTaskFavoriteCollectionIds(task, state.defaultFavoriteCollectionId).includes(state.activeFavoriteCollectionId)
+        ) return false
+      }
+      if (!taskMatchesFilterStatus(task, state.filterStatus)) return false
+      return taskMatchesSearchQuery(task, q)
+    })
+    .sort((a, b) => b.createdAt - a.createdAt)
+}
+
 export function showCodexCliPrompt(force = false, reason = '接口返回的提示词已被改写') {
   const state = useStore.getState()
   const settings = state.settings
   const promptKey = getCodexCliPromptKey(settings)
   if (!force && (settings.codexCli || state.dismissedCodexCliPrompts.includes(promptKey))) return
   const promptRewriteGuardMessage = settings.allowPromptRewrite
-    ? '当前已允许模型改写优化提示词，因此不会额外加入不改写要求。'
-    : '同时，提示词文本开头会加入简短的不改写要求，避免模型重写提示词，偏离原意。'
+    ? t('helpers.promptRewritingIsEnabled')
+    : t('helpers.theAppAlsoAsksTheModelTo')
 
   state.setConfirmDialog({
-    title: '检测到 Codex CLI API',
-    message: `${reason}，当前 API 来源很可能是 Codex CLI。\n\n是否开启 Codex CLI 兼容模式？开启后会禁用在此处无效的质量参数，并在 Images API 多图生成时使用并发请求，解决该 API 数量参数无效的问题。${promptRewriteGuardMessage}`,
-    confirmText: '开启',
+    title: t('helpers.codexCliApiDetected'),
+    message: t('helpers.theCurrentApiSourceIsLikelyCodex', { reason: translateMessage(reason), promptRewriteGuardMessage }),
+    confirmText: t('helpers.enable'),
     action: () => {
       const state = useStore.getState()
       state.dismissCodexCliPrompt(promptKey)
@@ -126,7 +182,10 @@ export function getTaskApiProfile(settings: AppSettings, task: TaskRecord): ApiP
 }
 
 export function getTaskApiProfileName(task: TaskRecord) {
-  return task.apiProfileName || task.apiModel || '未知配置'
+  if (task.apiProfileId && task.apiProfileName) {
+    return getApiProfileDisplayName({ id: task.apiProfileId, name: task.apiProfileName })
+  }
+  return task.apiProfileName || task.apiModel || t('taskRunner.unknownConfiguration')
 }
 
 export { isNetworkRecoverableError }
@@ -165,7 +224,7 @@ export function getApiRequestNetworkErrorHint(
     if (usesApiProxy && !isTauri) {
       return '提示：请求立即失败，请检查 API 代理服务是否正常运行。'
     }
-    const unsupportedApiHint = profile && supportsResponsesApi(profile.provider) && !getImageModelFamily(profile)
+    const unsupportedApiHint = profile && supportsResponsesApi(profile.provider) && !getImageModelFamily(profile) && !usesNativeGeminiTextApi(profile)
       ? `\n· API 不支持 ${getApiModeApiName(profile.apiMode)}`
       : ''
     // 客户端不受跨域限制，不提示跨域原因
@@ -269,31 +328,38 @@ export async function persistTaskStreamPartialImage(taskId: string, dataUrl: str
 
 export function updateTaskInStore(taskId: string, patch: Partial<TaskRecord>) {
   const { tasks, setTasks, defaultFavoriteCollectionId } = useStore.getState()
-  let previousTask: TaskRecord | undefined
-  let task: TaskRecord | undefined
-  const updated = tasks.map((t) => {
-    if (t.id !== taskId) return t
-    previousTask = t
-    const newlyCompleted = t.status !== 'done' && patch.status === 'done' && isGalleryTask(t) && t.galleryViewed === undefined
-    const next = normalizeTaskAsyncJob({ ...t, ...normalizeFavoritePatch(t, patch, defaultFavoriteCollectionId), ...(newlyCompleted ? { galleryViewed: false } : {}) })
-    task = next
-    return next
-  })
-  if (task && task.status === 'error' && task.finishedAt !== null && !task.asyncJob?.recoverable
-    && (previousTask?.status === 'running' || (previousTask?.status === 'error' && previousTask.finishedAt === null))
-    && isGalleryTask(task)) {
-    scheduleAutomaticGalleryTaskRetry(task.id)
+  const previous = tasks.find((task) => task.id === taskId)
+  if (previous && patch.status === 'error' && patch.finishedAt != null && getTaskLifecycle(previous) !== 'error' && patch.autoRetryTracked) {
+    patch = { ...patch, autoRetryFailures: (previous.autoRetryFailures ?? 0) + 1 }
   }
+  const updated = tasks.map((t) =>
+    t.id === taskId ? { ...t, ...normalizeFavoritePatch(t, patch, defaultFavoriteCollectionId) } : t,
+  )
+  const task = updated.find((t) => t.id === taskId)
   setTasks(updated)
-  if (task) putTask(task)
+  maybeOpenSupportPrompt(tasks, updated, taskId)
+  if (task) {
+    try {
+      void putTask(task).catch((err) => console.warn('Failed to persist task', err))
+    } catch (err) {
+      console.warn('Failed to persist task', err)
+    }
+  }
 }
 
-/** 单独持久化已查看标记，避免详情打开导致整张虚拟画廊重新计算。 */
-export function markGalleryTaskViewed(task: TaskRecord) {
-  if (!isGalleryTask(task) || task.galleryViewed) return
-  task.galleryViewed = true
-  notifyGalleryTaskViewed(task.id)
-  void putTask(task)
+export function markTaskViewed(taskId: string) {
+  const state = useStore.getState()
+  const task = state.tasks.find((item) => item.id === taskId)
+  if (!task || task.status !== 'done' || task.viewed === true) return
+  const next = { ...task, viewed: true }
+  state.setTasks(state.tasks.map((item) => item.id === taskId ? next : item))
+  if (isTauri || typeof indexedDB !== 'undefined') {
+    try {
+      void putTask(next).catch((err) => console.warn('Failed to persist viewed task', err))
+    } catch (err) {
+      console.warn('Failed to persist viewed task', err)
+    }
+  }
 }
 
 export async function storeGalleryResult(task: TaskRecord, profile: ApiProfile, result: CallApiResult) {

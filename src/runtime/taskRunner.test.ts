@@ -9,6 +9,7 @@ import { hasInterruptibleOperations } from '../lib/dataOperations'
 import { ALL_FAVORITES_COLLECTION_ID } from '../lib/favoriteState'
 import { getTaskOutputSlots } from '../lib/taskState'
 import { FetchConnectError } from '../lib/platform'
+import { setLanguage } from '../lib/i18n'
 
 vi.mock('../lib/db', async () => (await import('../test/storeTestHarness')).dbMock)
 vi.mock('../providers/registry', async (importOriginal) => ({
@@ -411,6 +412,28 @@ describe('mask draft lifecycle in store actions', () => {
     const state = useStore.getState()
     expect(state.tasks).toHaveLength(1)
     expect(state.showToast).toHaveBeenCalledWith('任务已提交', 'success')
+  })
+
+  it('自动重试时保留首次请求时间并累计失败次数', async () => {
+    useStore.setState({
+      appMode: 'gallery',
+      prompt: 'automatic retry prompt',
+      inputImages: [],
+      params: { ...DEFAULT_PARAMS },
+      settings: { ...useStore.getState().settings, automationEnabled: true },
+    })
+    vi.mocked(callImageApi)
+      .mockRejectedValueOnce(new Error('first attempt failed'))
+      .mockResolvedValueOnce({ images: [], actualParams: {}, actualParamsList: [], revisedPrompts: [] })
+
+    await submitTask()
+    await vi.waitFor(() => expect(useStore.getState().tasks[0]?.status).toBe('done'))
+
+    const current = useStore.getState().tasks[0]
+    expect(callImageApi).toHaveBeenCalledTimes(2)
+    expect(current.autoRetryFailures).toBe(1)
+    expect(current.createdAt).toBeLessThanOrEqual(current.startedAt ?? 0)
+    expect(current.lastAutoRetryAt).toBe(current.startedAt)
   })
 
   it('does not apply the outer watchdog to concurrent Codex CLI custom requests', async () => {
@@ -1053,6 +1076,41 @@ describe('reused task API profile', () => {
     }))
     expect(state.showSettings).toBe(false)
   })
+
+  it('uses localized display names for the default API profile when reusing tasks in English', async () => {
+    const { setLanguage } = await import('../lib/i18n')
+    const stockProfile = createDefaultOpenAIProfile({ apiKey: 'openai-key' })
+    try {
+      setLanguage('en')
+      useStore.setState({
+        settings: normalizeSettings({
+          ...useStore.getState().settings,
+          profiles: [stockProfile, falProfile],
+          activeProfileId: stockProfile.id,
+        }),
+      })
+      await reuseConfig(task({ apiProvider: 'fal', apiProfileId: 'missing-profile' }))
+      expect(useStore.getState().setConfirmDialog).toHaveBeenLastCalledWith(expect.objectContaining({
+        title: 'API configuration unavailable',
+        message: 'The reused task’s API configuration **Unknown configuration** is missing. Submit using the current configuration **Default**?',
+      }))
+
+      // 切换当前配置为非默认配置后，复用默认配置的任务时 Toast 显示 Default
+      useStore.setState({
+        settings: normalizeSettings({
+          ...useStore.getState().settings,
+          activeProfileId: falProfile.id,
+        }),
+      })
+      await reuseConfig(task({ apiProvider: 'openai', apiProfileId: stockProfile.id, apiProfileName: stockProfile.name }))
+      expect(useStore.getState().showToast).toHaveBeenLastCalledWith(
+        'Temporarily using the task’s API configuration “Default”',
+        'success',
+      )
+    } finally {
+      setLanguage('zh-CN')
+    }
+  })
 })
 
 describe('task failure notification', () => {
@@ -1096,58 +1154,8 @@ describe('task failure notification', () => {
     await submitTask()
     await vi.waitFor(() => expect(useStore.getState().tasks[0]?.status).toBe('error'))
 
-    expect(useStore.getState().showToast).toHaveBeenCalledWith('接口报错', 'error')
-    expect(useStore.getState().detailTaskId).toBeNull()
     expect(showBrowserNotification).toHaveBeenCalledOnce()
     expect(showBrowserNotification).toHaveBeenCalledWith('图像生成失败', { body: '请回到应用查看详情。', tag: 'task-failure' })
-  })
-
-  it('automatically retries in place, preserving the original task identity and counting each failure', async () => {
-    const firstRequest = deferred<Awaited<ReturnType<typeof callImageApi>>>()
-    vi.mocked(callImageApi)
-      .mockImplementationOnce(() => firstRequest.promise)
-      .mockRejectedValueOnce(new Error('自动重试仍失败'))
-      .mockResolvedValueOnce({ images: [], actualParams: {}, actualParamsList: [], revisedPrompts: [] })
-    useStore.setState({ autoRetryFailedTasks: true })
-
-    await submitTask()
-    await vi.waitFor(() => expect(callImageApi).toHaveBeenCalledOnce())
-    const original = useStore.getState().tasks[0]
-    firstRequest.reject(new Error('首次失败'))
-    await vi.waitFor(() => expect(useStore.getState().tasks[0]?.status).toBe('done'))
-
-    const retried = useStore.getState().tasks[0]
-    expect(retried).toMatchObject({ id: original.id, createdAt: original.createdAt, status: 'done', retryFailureCount: 2 })
-    expect(retried.startedAt).toBeGreaterThanOrEqual(original.startedAt ?? original.createdAt)
-    expect(retried.autoRetryNoticeUntil).toBeGreaterThan(retried.startedAt ?? 0)
-    expect(callImageApi).toHaveBeenCalledTimes(3)
-    expect(vi.mocked(callImageApi).mock.calls.map(([request]) => request.prompt)).toEqual(['prompt', 'prompt', 'prompt'])
-    expect(vi.mocked(callImageApi).mock.calls[1][0].params).toEqual(vi.mocked(callImageApi).mock.calls[0][0].params)
-    expect(useStore.getState().showToast).not.toHaveBeenCalledWith('首次失败', 'error')
-    expect(useStore.getState().showToast).not.toHaveBeenCalledWith('自动重试仍失败', 'error')
-    expect(useStore.getState().detailTaskId).toBeNull()
-  })
-
-  it('keeps automatic retries inside a queued batch until its final outcome', async () => {
-    vi.mocked(callImageApi)
-      .mockRejectedValueOnce(new Error('首次失败'))
-      .mockRejectedValueOnce(new Error('重试仍失败'))
-      .mockResolvedValue({ images: [], actualParams: {}, actualParamsList: [], revisedPrompts: [] })
-    useStore.setState({
-      autoRetryFailedTasks: true,
-      settings: { ...useStore.getState().settings, showBatchPrompt: true, batchPromptEnabled: true, batchPromptMode: 'queue' },
-      prompt: 'first\n\n\nsecond',
-    })
-
-    await submitTask()
-
-    expect(callImageApi).toHaveBeenCalledTimes(4)
-    expect(vi.mocked(callImageApi).mock.calls.map(([request]) => request.prompt)).toEqual(['first', 'first', 'first', 'second'])
-    expect(useStore.getState().tasks.map((item) => item.status)).toEqual(['done', 'done'])
-    expect(useStore.getState().tasks.find((item) => item.prompt === 'first')?.retryFailureCount).toBe(2)
-    expect(useStore.getState().batchProgress).toBeNull()
-    expect(useStore.getState().showToast).not.toHaveBeenCalledWith('首次失败', 'error')
-    expect(useStore.getState().showToast).not.toHaveBeenCalledWith('重试仍失败', 'error')
   })
 
   it('does not notify a failure when the setting is off', async () => {
@@ -1424,6 +1432,34 @@ describe('参考图数量限制入口', () => {
     })
   })
 
+  it.each([
+    ['zh-CN', '保存参考图失败'],
+    ['en', 'Could not save reference image'],
+  ] as const)('summarizes reference-image save errors in %s and logs the original error', async (language, heading) => {
+    vi.stubGlobal('localStorage', { setItem: vi.fn() })
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const error = new Error('Could not read stored image data')
+
+    try {
+      setLanguage(language)
+      useStore.setState({
+        inputImages: [imageA, { ...imageB, markupImageId: 'unreadable-markup' }],
+        showToast: useStore.getInitialState().showToast,
+      })
+      vi.mocked(getImage).mockRejectedValueOnce(error)
+
+      expect(await submitTask()).toEqual([])
+      expect(useStore.getState().toast).toEqual({ message: heading, type: 'error' })
+      expect(log).toHaveBeenCalledWith('保存参考图失败', error)
+      expect(useStore.getState().tasks).toEqual([])
+      expect(callImageApi).not.toHaveBeenCalled()
+    } finally {
+      setLanguage('zh-CN')
+      log.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('共用添加入口保留超限图片，重复图片不占名额', () => {
     for (const img of images.slice(0, 5)) useStore.getState().addInputImage(img)
     expect(() => useStore.getState().addInputImage(images[0])).not.toThrow()
@@ -1602,6 +1638,57 @@ describe('参考图数量限制入口', () => {
     await submitAgentMessage()
     expect(useStore.getState().showToast).toHaveBeenCalledWith(expect.stringContaining('最多支持 5 张'), 'error')
     expect(useStore.getState().inputImages).toEqual(images)
+    expect(callImageApi).not.toHaveBeenCalled()
+  })
+
+  it('提交、重试、临时复用配置、批量模式与 SVG 模式遇到不支持的模型时通过 toast 拦截且不发起请求', async () => {
+    const unsupported = createDefaultOpenAIProfile({ id: 'bad', provider: 'openai', apiMode: 'images', apiKey: 'test-key', model: 'dall-e-3' })
+    const good = createDefaultOpenAIProfile({ id: 'good', provider: 'openai', apiMode: 'images', apiKey: 'test-key', model: 'gpt-image-2.6-sunburst', svgModel: 'gpt-image-2' })
+    const failedTask = task({ id: 'failed-1', status: 'error', error: '上次失败' })
+    useStore.setState({
+      settings: normalizeSettings({ profiles: [unsupported, good], activeProfileId: unsupported.id, showBatchPrompt: true, batchPromptEnabled: true }),
+      appMode: 'gallery',
+      prompt: '画一只猫\n\n\n画一只狗',
+      inputImages: [],
+      tasks: [failedTask],
+      batchProgress: null,
+      showToast: vi.fn(),
+    })
+    vi.mocked(callImageApi).mockClear()
+
+    // 批量模式拦截，不启动批量进度
+    expect(await submitTask()).toEqual([])
+    expect(useStore.getState().showToast).toHaveBeenLastCalledWith(expect.stringContaining('DALL·E'), 'error')
+    expect(useStore.getState().batchProgress).toBeNull()
+    expect(callImageApi).not.toHaveBeenCalled()
+
+    await retryTask(failedTask)
+    expect(useStore.getState().showToast).toHaveBeenLastCalledWith(expect.stringContaining('DALL·E'), 'error')
+    expect(callImageApi).not.toHaveBeenCalled()
+
+    // 临时复用配置指向不支持的模型时拦截
+    useStore.setState({
+      settings: normalizeSettings({ profiles: [unsupported, good], activeProfileId: good.id, reuseTaskApiProfileTemporarily: true }),
+      reusedTaskApiProfileId: unsupported.id,
+      reusedTaskApiModel: 'dall-e-3',
+      prompt: '画一只猫',
+      params: { ...DEFAULT_PARAMS, output_format: 'png' },
+    })
+    expect(await submitTask()).toEqual([])
+    expect(useStore.getState().showToast).toHaveBeenLastCalledWith(expect.stringContaining('DALL·E'), 'error')
+    expect(callImageApi).not.toHaveBeenCalled()
+
+    // 输出 SVG 且 svgModel 不受支持时在提交和重试时拦截
+    useStore.setState({
+      reusedTaskApiProfileId: null,
+      reusedTaskApiModel: null,
+      params: { ...DEFAULT_PARAMS, output_format: 'svg' },
+      tasks: [task({ id: 'svg-failed', status: 'error', error: '上次失败', params: { ...DEFAULT_PARAMS, output_format: 'svg' } })],
+    })
+    expect(await submitTask()).toEqual([])
+    expect(useStore.getState().showToast).toHaveBeenLastCalledWith(expect.stringContaining('不支持作为文本模型使用'), 'error')
+    await retryTask(useStore.getState().tasks[0])
+    expect(useStore.getState().showToast).toHaveBeenLastCalledWith(expect.stringContaining('不支持作为文本模型使用'), 'error')
     expect(callImageApi).not.toHaveBeenCalled()
   })
 })

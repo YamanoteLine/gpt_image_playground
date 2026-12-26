@@ -1,17 +1,16 @@
-import { useCallback, useEffect, useMemo } from 'react'
+import { useCallback, useMemo } from 'react'
+import { t, useLanguage } from '../../lib/i18n'
 import { deleteFavoriteCollection, removeMultipleTasks, taskMatchesFilterStatus, taskMatchesSearchQuery, useStore } from '../../store'
-import { ALL_FAVORITES_COLLECTION_ID, getTaskFavoriteCollectionIds } from '../../lib/favoriteState'
+import { ALL_FAVORITES_COLLECTION_ID, getFavoriteCollectionDisplayName, getTaskFavoriteCollectionIds } from '../../lib/favoriteState'
 import { useVisibleTasks } from '../../hooks/usePrivacyMode'
-import { getDownloadFileNameBase } from '../../lib/exportFileName'
 import { downloadImageEntriesAsZip, downloadImageIds, formatExportFileTime, getDownloadErrorMessage, getTaskOutputImageZipEntries, notifyDownloadResult } from '../../lib/downloadImages'
 import { pickSaveDir } from '../../lib/saveFile'
 import { isTauri } from '../../lib/platform'
-import { getCollectionTasks } from '../favorites/favoriteUtils'
+import { getCollectionTasks, type CollectionCard } from '../favorites/favoriteUtils'
 
 export function useGalleryBatchSelection() {
-  const appMode = useStore((s) => s.appMode)
-  const settings = useStore((s) => s.settings)
-  const zipDownloadRoutes = settings.zipDownloadRoutes
+  const language = useLanguage()
+  const zipDownloadRoutes = useStore((s) => s.settings.zipDownloadRoutes)
   const showToast = useStore((s) => s.showToast)
   const setConfirmDialog = useStore((s) => s.setConfirmDialog)
   const selectedTaskIds = useStore((s) => s.selectedTaskIds)
@@ -46,26 +45,27 @@ export function useGalleryBatchSelection() {
 
   const inCollectionOverview = filterFavorite && !activeFavoriteCollectionId
 
-  const favoriteCollectionCards = useMemo(() => {
+  const allFavoritesName = t('common.all')
+  const favoriteCollectionCards = useMemo<CollectionCard[]>(() => {
     return [
       {
         id: ALL_FAVORITES_COLLECTION_ID,
-        name: '全部',
+        name: allFavoritesName,
         tasks: getCollectionTasks(ALL_FAVORITES_COLLECTION_ID, tasks, defaultFavoriteCollectionId),
       },
       ...favoriteCollections.map((collection) => ({
         id: collection.id,
-        name: collection.name,
+        name: getFavoriteCollectionDisplayName(collection),
         collection,
         tasks: getCollectionTasks(collection.id, tasks, defaultFavoriteCollectionId),
       })),
     ]
-  }, [defaultFavoriteCollectionId, favoriteCollections, tasks])
+  }, [allFavoritesName, defaultFavoriteCollectionId, favoriteCollections, language, tasks])
 
   const filteredFavoriteCollectionCards = useMemo(() => {
     if (!searchQuery.trim()) return favoriteCollectionCards
     const lowerQuery = searchQuery.toLowerCase()
-    return favoriteCollectionCards.filter((collection) => collection.name.toLowerCase().includes(lowerQuery))
+    return favoriteCollectionCards.filter((c) => c.name.toLowerCase().includes(lowerQuery) || c.collection?.name.toLowerCase().includes(lowerQuery))
   }, [favoriteCollectionCards, searchQuery])
 
   const handleSelectAllVisibleTasks = useCallback(() => {
@@ -106,10 +106,13 @@ export function useGalleryBatchSelection() {
 
   const handleDeleteSelected = useCallback(() => {
     setConfirmDialog({
-      title: '批量删除',
-      message: `确定要删除选中的 ${selectedTaskIds.length} 个任务吗？`,
-      confirmOnDeleteKey: true,
-      action: () => removeMultipleTasks(selectedTaskIds),
+      title: t('galleryBatchSelection.deleteTasks'),
+      message: t('galleryBatchSelection.deleteTheSelectedTasks', { selectedTaskIdsCount: selectedTaskIds.length }),
+      tone: 'danger',
+      confirmOnDelete: true,
+      action: () => {
+        removeMultipleTasks(selectedTaskIds)
+      },
     })
   }, [selectedTaskIds, setConfirmDialog])
 
@@ -117,19 +120,17 @@ export function useGalleryBatchSelection() {
     const selectedTasks = tasks.filter((t) => selectedTaskIds.includes(t.id))
     const imageIds = selectedTasks.flatMap((t) => t.outputImages || [])
     if (imageIds.length === 0) {
-      showToast('选中的任务没有图片', 'info')
+      showToast(t('galleryBatchSelection.theSelectedTasksHaveNoImages'), 'info')
       return
     }
 
     try {
-      const now = new Date()
-      const timeStr = formatExportFileTime(now)
-      const fileNameBase = getDownloadFileNameBase(settings, selectedTasks.length === 1 ? selectedTasks[0].prompt : undefined, `batch-${timeStr}`, now)
-      const entries = getTaskOutputImageZipEntries(selectedTasks, settings, now)
-      const custom = settings.downloadFileNameFormat !== 'original'
+      const timeStr = formatExportFileTime(new Date())
+      const fileNameBase = `batch-${timeStr}`
+      const prompts = Object.fromEntries(selectedTasks.flatMap((task) => task.outputImages.map((id) => [id, task.prompt])))
       const result = zipDownloadRoutes.includes('task-selection')
-        ? await downloadImageEntriesAsZip(entries, fileNameBase)
-        : await downloadImageIds(custom ? entries.map((entry) => entry.imageId) : imageIds, fileNameBase, undefined, custom ? entries.map((entry) => entry.fileNameBase!) : undefined, custom ? entries.map((entry) => entry.prompt) : undefined)
+        ? await downloadImageEntriesAsZip(getTaskOutputImageZipEntries(selectedTasks), fileNameBase)
+        : await downloadImageIds(imageIds, fileNameBase, undefined, { prompts })
       if (result.canceled) return
       notifyDownloadResult(result, showToast)
     } catch (err) {
@@ -137,7 +138,7 @@ export function useGalleryBatchSelection() {
       showToast(getDownloadErrorMessage(err), 'error')
     }
     clearSelection()
-  }, [tasks, selectedTaskIds, zipDownloadRoutes, showToast, clearSelection, settings])
+  }, [tasks, selectedTaskIds, zipDownloadRoutes, showToast, clearSelection])
 
   const handleDownloadSelectedFavoriteCollections = useCallback(async () => {
     const selectedIdSet = new Set(selectedFavoriteCollectionIds)
@@ -157,14 +158,14 @@ export function useGalleryBatchSelection() {
       const dir = isTauri && selectedCollections.length > 1 ? await pickSaveDir() : null
       if (isTauri && selectedCollections.length > 1 && !dir) return
       for (const collection of selectedCollections) {
-        const entries = getTaskOutputImageZipEntries(collection.tasks, settings)
+        const entries = getTaskOutputImageZipEntries(collection.tasks)
         if (entries.length === 0) continue
         const zipName = collection.id === ALL_FAVORITES_COLLECTION_ID
           ? `favorites-all-${timeStr}`
-          : `favorites-${collection.name}-${timeStr}`
+          : `favorites-${collection.collection?.name ?? collection.name}-${timeStr}`
         const result = useZipDownload
           ? await downloadImageEntriesAsZip(entries, zipName, dir)
-          : await downloadImageIds(entries.map((entry) => entry.imageId), zipName, dir, settings.downloadFileNameFormat === 'original' ? undefined : entries.map((entry) => entry.fileNameBase!), entries.map((entry) => entry.prompt))
+          : await downloadImageIds(entries.map((entry) => entry.imageId), zipName, dir, { prompts: Object.fromEntries(entries.map((entry) => [entry.imageId, entry.prompt ?? ''])) })
         if (result.canceled) return
         successCount += result.successCount
         failCount += result.failCount
@@ -175,14 +176,17 @@ export function useGalleryBatchSelection() {
       }
 
       if (successCount === 0 && failCount === 0) {
-        showToast('选中的收藏夹没有图片', 'info')
+        showToast(t('galleryBatchSelection.theSelectedCollectionsHaveNoImages'), 'info')
       } else {
         notifyDownloadResult(
           { successCount, failCount, location, error },
           showToast,
           useZipDownload && downloadedCollectionCount > 1
-            ? `下载成功：${downloadedCollectionCount} 个压缩包，${successCount} 张图片`
-            : `下载成功：${successCount} 张图片`,
+            ? t('galleryBatchSelection.downloadedZipFilesWithImages', {
+                zips: t('galleryBatchSelection.zipFileCount', { count: downloadedCollectionCount }),
+                images: t('galleryBatchSelection.imageCount', { count: successCount }),
+              })
+            : t('galleryBatchSelection.downloadedImages', { successCount }),
         )
       }
     } catch (err) {
@@ -190,17 +194,17 @@ export function useGalleryBatchSelection() {
       showToast(getDownloadErrorMessage(err), 'error')
     }
     clearFavoriteCollectionSelection()
-  }, [clearFavoriteCollectionSelection, favoriteCollectionCards, selectedFavoriteCollectionIds, zipDownloadRoutes, showToast, settings])
+  }, [clearFavoriteCollectionSelection, favoriteCollectionCards, selectedFavoriteCollectionIds, zipDownloadRoutes, showToast])
 
   const handleDeleteSelectedFavoriteCollections = useCallback(() => {
     const selectedIdSet = new Set(selectedFavoriteCollectionIds)
     const selectedCollections = favoriteCollections.filter((collection) => selectedIdSet.has(collection.id))
     if (selectedCollections.length === 0) {
-      showToast('没有可删除的收藏夹', 'info')
+      showToast(t('galleryBatchSelection.noCollectionsCanBeDeleted'), 'info')
       return
     }
     if (favoriteCollections.length - selectedCollections.length < 1) {
-      showToast('至少保留一个收藏夹', 'error')
+      showToast(t('common.keepAtLeastOneCollection'), 'error')
       return
     }
 
@@ -211,11 +215,12 @@ export function useGalleryBatchSelection() {
         .flatMap((task) => task.outputImages || []),
     ).size
     setConfirmDialog({
-      title: '批量删除收藏夹',
-      message: `确定要删除选中的 ${selectedCollections.length} 个收藏夹吗？`,
+      title: t('galleryBatchSelection.deleteCollections'),
+      message: t('galleryBatchSelection.deleteTheSelectedCollections', { selectedCollectionsCount: selectedCollections.length }),
+      tone: 'danger',
       checkbox: imageCount > 0
         ? {
-            label: `同时删除收藏夹中的图片（${imageCount} 张）`,
+            label: t('galleryBatchSelection.alsoDeleteTheImagesInTheseCollections', { imageCount }),
             tone: 'danger',
           }
         : undefined,
@@ -227,23 +232,6 @@ export function useGalleryBatchSelection() {
       },
     })
   }, [clearFavoriteCollectionSelection, defaultFavoriteCollectionId, favoriteCollections, selectedFavoriteCollectionIds, setConfirmDialog, showToast, tasks])
-
-  useEffect(() => {
-    if (appMode !== 'gallery' || (!selectedTaskIds.length && !(inCollectionOverview && selectedFavoriteCollectionIds.length))) return
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Delete' || event.repeat || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-      const target = event.target instanceof HTMLElement ? event.target : null
-      if (target?.isContentEditable || target?.closest('input, textarea, select, [contenteditable="true"], [role="textbox"]')) return
-      if (window.getSelection()?.isCollapsed === false) return
-      const state = useStore.getState()
-      if (state.confirmDialog || state.showSettings || state.detailTaskId || state.lightboxImageId || state.maskEditorImageId || state.sketchBoard || state.privacyMode) return
-      event.preventDefault()
-      if (inCollectionOverview && selectedFavoriteCollectionIds.length) handleDeleteSelectedFavoriteCollections()
-      else if (selectedTaskIds.length) handleDeleteSelected()
-    }
-    document.addEventListener('keydown', handleKeyDown)
-    return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [appMode, handleDeleteSelected, handleDeleteSelectedFavoriteCollections, inCollectionOverview, selectedFavoriteCollectionIds.length, selectedTaskIds.length])
 
   const showFavoriteCollectionBatchBar = inCollectionOverview && selectedFavoriteCollectionIds.length > 0
   const showTaskBatchBar = !showFavoriteCollectionBatchBar && selectedTaskIds.length > 0

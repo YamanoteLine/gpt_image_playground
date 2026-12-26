@@ -71,9 +71,6 @@
   --tone-amber-strong: 180 83 9;
   --tone-purple: 147 51 234;
   --tone-purple-strong: 126 34 206;
-  /* 字体由 src/lib/fonts.ts 按设置覆盖并按需加载字体文件，这里是脚本运行前的初始值 */
-  --font-ui-sans: 'HarmonyOS Sans SC', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif;
-  --font-mono: 'Maple Mono NF CN', 'Cascadia Code', 'SF Mono', Menlo, Consolas, monospace;
   --safe-area-top: env(safe-area-inset-top, 0px);
   --safe-area-right: env(safe-area-inset-right, 0px);
   --safe-area-bottom: env(safe-area-inset-bottom, 0px);
@@ -475,9 +472,20 @@ input[type="number"] {
 .markdown-renderer :where(:not(pre) > code) {
   border-radius: 0.35rem;
   background: rgba(113, 113, 122, 0.12);
-  font-family: var(--font-mono);
+  @apply font-mono;
   font-size: 0.92em;
   padding: 0.1rem 0.32rem;
+}
+
+/* 公式由浏览器原生 MathML 渲染。 */
+.markdown-renderer .katex-html {
+  display: none;
+}
+
+.markdown-renderer .katex-display {
+  display: block;
+  overflow-x: auto;
+  padding-block: 0.25em;
 }
 
 .markdown-renderer :where(table) {

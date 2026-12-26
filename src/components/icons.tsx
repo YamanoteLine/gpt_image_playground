@@ -138,15 +138,6 @@ export function RefreshIcon(props: SVGProps<SVGSVGElement>) {
   )
 }
 
-export function ImageMetadataIcon(props: SVGProps<SVGSVGElement>) {
-  return (
-    <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" {...props}>
-      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 5a2 2 0 012-2h12a2 2 0 012 2v14H4V5z" />
-      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 8h.01M8 12h8m-8 4h8M6 21h12" />
-    </svg>
-  )
-}
-
 export function CodeIcon(props: SVGProps<SVGSVGElement>) {
   return (
     <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" {...props}>

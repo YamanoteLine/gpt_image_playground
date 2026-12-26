@@ -1,8 +1,8 @@
-import type { IMAGE_BACKGROUNDS, IMAGE_COMPLEXITIES, IMAGE_PARAMETER_VALUES, IMAGE_THINKING_LEVELS, OUTPUT_FORMATS } from './domain/image/parameterSchema'
+import type { IMAGE_BACKGROUNDS, IMAGE_COMPLEXITIES, IMAGE_PARAMETER_VALUES, IMAGE_SAFETY_TOLERANCES, IMAGE_THINKING_LEVELS, OUTPUT_FORMATS } from './domain/image/parameterSchema'
 
 export {
   GIF_FRAME_COUNT_RANGE, GIF_FRAME_DURATION_RANGE, IMAGE_BACKGROUNDS, IMAGE_COMPLEXITIES, IMAGE_PARAMETER_VALUES,
-  IMAGE_THINKING_LEVELS, OUTPUT_COMPRESSION_RANGE, OUTPUT_FORMATS, OUTPUT_IMAGE_COUNT_RANGE,
+  IMAGE_SAFETY_TOLERANCES, IMAGE_THINKING_LEVELS, OUTPUT_COMPRESSION_RANGE, OUTPUT_FORMATS, OUTPUT_IMAGE_COUNT_RANGE,
 } from './domain/image/parameterSchema'
 
 // ===== 设置 =====
@@ -22,7 +22,6 @@ export const ZIP_DOWNLOAD_ROUTE_VALUES = [
 ] as const
 export type ZipDownloadRoute = typeof ZIP_DOWNLOAD_ROUTE_VALUES[number]
 export const DEFAULT_ZIP_DOWNLOAD_ROUTES: ZipDownloadRoute[] = ['task-selection', 'favorite-collection-selection']
-export type DownloadFileNameFormat = 'original' | 'prefix-timestamp' | 'timestamp-suffix' | 'prompt-timestamp' | 'timestamp-prompt'
 export type BuiltInApiProvider = 'openai' | 'google' | 'xai' | 'bytedance' | 'new-api' | 'sb2api-async' | 'fal'
 export type ApiProvider = BuiltInApiProvider | string
 export type CustomProviderTemplate = 'http-image'
@@ -165,13 +164,14 @@ export type ReferenceImageEditAction = 'ask' | 'sketch' | 'mask'
 
 /** 仅客户端：下载和导出时每次询问保存位置，还是直接保存到默认保存地址 */
 export type SaveLocationMode = 'ask' | 'default'
+export type DownloadFileNameMode = 'prefix' | 'suffix' | 'promptPrefix' | 'promptSuffix'
 
 /** 重试任务时新建任务，还是覆盖原任务 */
 export type RetryMode = 'new' | 'overwriteFailed' | 'overwriteAll'
 
-/** 字体选择：default 表示使用部署默认（VITE_DEFAULT_UI_FONT / VITE_DEFAULT_MONO_FONT）；builtin 为内置字体，加载来源由 VITE_BUILTIN_FONT_SOURCE 决定 */
-export type FontMode = 'default' | 'builtin' | 'system' | 'custom'
 export type ColorMode = 'system' | 'light' | 'dark'
+export type Language = 'zh-CN' | 'en'
+export type LanguageMode = 'auto' | Language
 
 /** 打开画板的请求：baseImageSrc 为空时是空白画板，replaceImageId 表示完成后替换该参考图 */
 export interface SketchBoardRequest {
@@ -206,6 +206,8 @@ export interface AppSettings {
   persistInputOnRestart: boolean
   reuseTaskApiProfileTemporarily: boolean
   alwaysShowRetryButton: boolean
+  /** 在任务详情和全屏预览底部显示跨任务切换条 */
+  showTaskNavigationBar: boolean
   /** 在收藏夹页新建的任务自动加入当前收藏夹 */
   saveTasksToActiveFavoriteCollection: boolean
   retryMode: RetryMode
@@ -220,12 +222,7 @@ export interface AppSettings {
   /** 切换隐私模式的快捷键，如 Ctrl+Shift+H；空字符串表示禁用 */
   privacyModeShortcut: string
   colorMode: ColorMode
-  uiFont: FontMode
-  /** uiFont 为 custom 时使用的本机字体名称 */
-  uiFontName: string
-  monoFont: FontMode
-  /** monoFont 为 custom 时使用的本机字体名称 */
-  monoFontName: string
+  language: LanguageMode
   /** 偏好设置：是否在首页提供多提示词批量提交 */
   showBatchPrompt: boolean
   /** 多提示词批量提交，提示词之间空两行分隔 */
@@ -236,10 +233,11 @@ export interface AppSettings {
   batchPromptConcurrency: number
   referenceImageEditAction: ReferenceImageEditAction
   zipDownloadRoutes: ZipDownloadRoute[]
-  downloadFileNameFormat: DownloadFileNameFormat
-  downloadFileNameText: string
   /** 仅客户端：默认保存地址本身由 Rust 侧保存，不在设置中 */
   saveLocationMode: SaveLocationMode
+  automationEnabled: boolean
+  downloadFileNameMode: DownloadFileNameMode
+  downloadFileNameText: string
   agentScrollToBottomAfterSubmit: boolean
   agentMaxToolRounds: number
   agentWebSearch: boolean
@@ -268,6 +266,7 @@ export interface TaskParams {
   output_format: typeof OUTPUT_FORMATS[number]
   output_compression: number | null
   moderation: typeof IMAGE_PARAMETER_VALUES.moderation[number]
+  safety_tolerance?: typeof IMAGE_SAFETY_TOLERANCES[number]
   n: number
   transparent_output: boolean
   background?: typeof IMAGE_BACKGROUNDS[number]
@@ -435,6 +434,10 @@ export interface TaskRecord {
   finishedAt: number | null
   /** 总耗时毫秒 */
   elapsed: number | null
+  viewed?: boolean
+  autoRetryTracked?: boolean
+  autoRetryFailures?: number
+  lastAutoRetryAt?: number
   /** 是否收藏 */
   isFavorite?: boolean
   /** 所属收藏夹 ID 列表 */
@@ -455,14 +458,6 @@ export interface TaskRecord {
   agentBatchItemId?: string
   /** Agent 图像工具实际动作 */
   agentToolAction?: 'generate' | 'edit' | 'auto' | string
-  /** 任务被用户打开后置为 true；新完成任务用 false 明确标记为未查看 */
-  galleryViewed?: boolean
-  /** 自动重试任务时短暂显示的提示截止时间 */
-  autoRetryNoticeUntil?: number
-  /** 任务被重试覆盖前累计失败的请求次数 */
-  retryFailureCount?: number
-  /** 任务被重试覆盖前累计成功的请求次数 */
-  retrySuccessCount?: number
 }
 
 export interface FavoriteCollection {
@@ -489,11 +484,18 @@ export interface AgentMessage {
   createdAt: number
 }
 
-export type LightboxContext = { type: 'input' } | {
-  type: 'history'
-  maskTargetImageId?: string | null
-  maskImageId?: string | null
-}
+export type DetailTaskSource =
+  | { type: 'gallery' }
+  | { type: 'agent-round'; conversationId: string; roundId: string }
+
+export type LightboxContext =
+  | { type: 'input' }
+  | { type: 'task-output'; taskId: string }
+  | {
+      type: 'history'
+      maskTargetImageId?: string | null
+      maskImageId?: string | null
+    }
 
 export interface AgentRound {
   id: string
@@ -611,6 +613,14 @@ export interface ResponsesOutputItem {
   arguments?: string
   /** function_call_output: JSON/text string or Responses input content */
   output?: string | ResponsesInputContentItem[]
+  /** Gemini 思维签名，回放工具调用及消息时透传 */
+  thoughtSignature?: string
+  /** Gemini 服务端内置工具类型（如 GOOGLE_SEARCH_WEB / URL_CONTEXT） */
+  toolType?: string
+  /** Gemini 服务端内置工具调用参数 */
+  toolArgs?: Record<string, unknown>
+  /** Gemini 服务端内置工具响应载荷 */
+  toolResponse?: Record<string, unknown>
   annotations?: Array<{
     type?: string
     start_index?: number
@@ -622,6 +632,7 @@ export interface ResponsesOutputItem {
     type?: string
     text?: string
     refusal?: string
+    thoughtSignature?: string
     annotations?: Array<{
       type?: string
       start_index?: number
@@ -674,6 +685,8 @@ export interface FalApiResponse {
   grounding_metadata?: unknown[]
   images?: FalImageFile[]
   image?: FalImageFile | string
+  svg?: FalImageFile | string
+  preview_image?: FalImageFile | null
   url?: string
   seed?: number
 }

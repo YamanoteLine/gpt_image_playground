@@ -1,12 +1,13 @@
 import type { ApiProfile, AppSettings, InputImage, TaskRecord } from '../types'
 import { createSettingsForApiProfile, getActiveApiProfile, normalizeSettings } from '../store/settingsSchema'
-import { getProfileById, splitModelList, validateApiProfile } from '../providers/profileConfig'
+import { getCustomProviderDefinition, getProfileById, splitModelList, validateApiProfile } from '../providers/profileConfig'
 import { isPresetConfigOnlyEnabled, isPresetProfile } from '../lib/presetConfig'
 import { remapImageMentionsForOrder, replaceImageMentionsForApi } from '../lib/promptImageMentions'
-import { commitTaskDeletion, deleteTask as deleteStoredTask, storeImage } from '../lib/db'
+import { storeImage } from '../lib/db'
 import { callImageApi } from '../providers/registry'
 import { IMAGE_FETCH_CORS_HINT } from '../providers/imagePipeline'
 import { resolveImageSpec, prepareImageRequest, usesResponsesApi } from '../domain/image'
+import { getImageProfileUnsupportedReason } from '../lib/modelSupportHelpers'
 import { validateMaskMatchesImage } from '../lib/canvasImage'
 import { getInputImageUrls, persistTaskInputImages, toReferenceImage } from '../lib/inputImages'
 import { orderInputImagesForMask } from '../lib/mask'
@@ -14,26 +15,21 @@ import { runWithConcurrency, splitBatchPrompts } from '../lib/batchPrompts'
 import { cacheImage, deleteCachedImage, ensureImageCached } from '../lib/imageCache'
 import { syncActiveInputDraft } from '../lib/inputDraftState'
 import { getNewTaskFavoritePatch, getTaskFavoriteCollectionIds } from '../lib/favoriteState'
-import { AGENT_STOPPED_MESSAGE, createRunningTask, createTaskErrorPatch, createTaskDonePatch, getTaskAsyncJob, getTaskLifecycle, isTaskActive } from '../lib/taskState'
-import { getPreviousFailureCount, getPreviousSuccessCount } from '../lib/promptSuccessStats'
+import { createRunningTask, createTaskErrorPatch, createTaskDonePatch, getTaskAsyncJob, getTaskLifecycle, isTaskActive } from '../lib/taskState'
 import { useStore, genId, orderImagesWithMaskFirst, isAgentTask, activeBatch, beginBatch, endBatch } from '../store/state'
-import { getPersistableTask, putTask } from '../store/persistence'
+import { putTask } from '../store/persistence'
 import {
   getTaskApiProfile, getTaskApiProfileName, updateTaskInStore, showCodexCliPrompt,
   createOpenAITimeoutError, type TimeoutStreamingHintProfile, getApiRequestNetworkErrorHint, getRawErrorPayload,
   isTaskHiddenByPrivacyMode, showTaskFailureNotification, showTaskCompletionNotification, storeGalleryResult,
-  persistTaskStreamPartialImage, deleteUnreferencedImageIds, setFinalGalleryTaskFailureHandler,
+  persistTaskStreamPartialImage, deleteUnreferencedImageIds,
 } from '../store/helpers'
-import { taskExecutions, taskRequestControllers, getTaskQueueCallbacks, stopTaskRequest, pauseTaskForRecovery } from './asyncRecovery'
+import { taskExecutions, taskRequestControllers, getTaskQueueCallbacks, stopTaskRequest, pauseTaskForRecovery, setAutomaticRetryHandler } from './asyncRecovery'
+import { t, translateMessage } from '../lib/i18n'
+import { getApiProfileDisplayName } from '../lib/profileDisplay'
 
 const syncTaskWatchdogTimers = new Map<string, ReturnType<typeof setTimeout>>()
-const autoRetriesInProgress = new Set<string>()
-const autoRetriesQueued = new Set<string>()
-const taskSettledWaiters = new Map<string, Set<() => void>>()
-
-function notifyTaskSettledWaiters(taskId: string) {
-  taskSettledWaiters.get(taskId)?.forEach((notify) => notify())
-}
+const retryingTaskIds = new Set<string>()
 
 function isRunningSyncTask(task: TaskRecord) {
   return task.status === 'running' && (task.apiProvider ?? 'openai') !== 'fal' && !getTaskAsyncJob(task)
@@ -55,11 +51,20 @@ function failSyncTaskIfStillRunning(taskId: string, error: string, now = Date.no
   const task = useStore.getState().tasks.find((item) => item.id === taskId)
   if (!task || !isRunningSyncTask(task)) return false
 
+  const automaticRetryEnabled = useStore.getState().settings.automationEnabled && !isAgentTask(task)
   updateTaskInStore(taskId, {
     ...createTaskErrorPatch(task, error, now),
     elapsed: Math.max(0, now - (task.startedAt ?? task.createdAt)),
+    autoRetryTracked: automaticRetryEnabled || task.autoRetryTracked,
   })
-  if (!useStore.getState().autoRetryFailedTasks || isAgentTask(task)) showTaskFailureNotification(task)
+  const failedTask = useStore.getState().tasks.find((item) => item.id === taskId)
+  if (automaticRetryEnabled && failedTask) {
+    void retryTask(failedTask, { auto: true }).then((retried) => {
+      if (!retried) showTaskFailureNotification(task)
+    }, () => showTaskFailureNotification(task))
+  } else {
+    showTaskFailureNotification(task)
+  }
   return true
 }
 
@@ -73,21 +78,24 @@ function scheduleSyncTaskWatchdog(taskId: string, timeoutSeconds: number, profil
   const timer = setTimeout(() => {
     syncTaskWatchdogTimers.delete(taskId)
     const failed = failSyncTaskIfStillRunning(taskId, createOpenAITimeoutError(timeoutSeconds, profile))
-    if (failed && !isTaskHiddenByPrivacyMode(task) && (!useStore.getState().autoRetryFailedTasks || isAgentTask(task))) useStore.getState().showToast('任务请求超时', 'error')
+    if (failed && !isTaskHiddenByPrivacyMode(task)) useStore.getState().showToast('任务请求超时', 'error')
   }, remainingMs)
   syncTaskWatchdogTimers.set(taskId, timer)
 }
 
 function createMissingReusedProfileDialog(
   reusedProfileName: string | null | undefined,
-  currentProfileName: string,
+  currentProfile: Pick<ApiProfile, 'id' | 'name'>,
   onConfirm: () => void,
 ) {
   return {
-    title: '找不到 API 配置',
-    message: `找不到复用任务所使用的 API 配置「${reusedProfileName || '未知配置'}」，要使用当前的 API 配置「${currentProfileName}」提交任务吗？`,
-    confirmText: '使用当前配置提交',
-    cancelText: '放弃提交',
+    title: t('taskRunner.apiConfigurationUnavailable'),
+    message: t('taskRunner.theReusedTaskSApiConfigurationIs', {
+      value: reusedProfileName || t('taskRunner.unknownConfiguration'),
+      currentProfileName: getApiProfileDisplayName(currentProfile),
+    }),
+    confirmText: t('taskRunner.submitWithCurrentConfiguration'),
+    cancelText: t('taskRunner.cancelSubmission'),
     action: onConfirm,
   }
 }
@@ -121,9 +129,12 @@ export async function submitTask(options: { allowFullMask?: boolean; useCurrentA
       if (options.useCurrentApiProfileWhenReusedMissing) {
         useStore.getState().setReusedTaskApiProfile(null)
       } else {
+        const missingProfileName = reusedTaskApiProfileId && reusedTaskApiProfileName
+          ? getApiProfileDisplayName({ id: reusedTaskApiProfileId, name: reusedTaskApiProfileName })
+          : reusedTaskApiProfileName
         setConfirmDialog(createMissingReusedProfileDialog(
-          reusedTaskApiProfileName,
-          activeProfile.name,
+          missingProfileName,
+          activeProfile,
           () => {
             void submitTask({ ...options, useCurrentApiProfileWhenReusedMissing: true })
           },
@@ -135,9 +146,17 @@ export async function submitTask(options: { allowFullMask?: boolean; useCurrentA
     }
   }
 
-  if (validateApiProfile(activeProfile)) {
-    showToast(`请先完善请求 API 配置：${validateApiProfile(activeProfile)}`, 'error')
+  const customProvider = getCustomProviderDefinition(normalizedSettings, activeProfile.provider)
+  const profileError = validateApiProfile(activeProfile, customProvider)
+  if (profileError) {
+    showToast(t('taskRunner.completeTheApiConfigurationFirst', { profileError: translateMessage(profileError) }), 'error')
     useStore.getState().setShowSettings(true)
+    return []
+  }
+
+  const unsupportedReason = getImageProfileUnsupportedReason(activeProfile, { customProvider })
+  if (unsupportedReason) {
+    showToast(unsupportedReason, 'error')
     return []
   }
 
@@ -170,7 +189,7 @@ export async function submitTask(options: { allowFullMask?: boolean; useCurrentA
     ? input.prompts
     : normalizedSettings.showBatchPrompt && normalizedSettings.batchPromptEnabled ? splitBatchPrompts(prompt) : []
   if (useStore.getState().batchProgress) {
-    showToast('批量任务进行中，请等待完成或停止后再提交', 'error')
+    showToast(t('taskRunner.waitForTheCurrentBatchToFinish'), 'error')
     return []
   }
   // 检查通过后立即占位，避免后续 await 期间重复提交启动第二批
@@ -184,9 +203,9 @@ export async function submitTask(options: { allowFullMask?: boolean; useCurrentA
       const coverage = await validateMaskMatchesImage(maskDraft.maskDataUrl, orderedInputImages[0].dataUrl)
       if (coverage === 'full' && !options.allowFullMask) {
         setConfirmDialog({
-          title: '确认编辑整张图片？',
-          message: '当前遮罩覆盖了整张图片，提交后可能会重绘全部内容。是否继续？',
-          confirmText: '继续提交',
+          title: t('taskRunner.editTheEntireImage'),
+          message: t('taskRunner.theMaskCoversTheEntireImageContinuing'),
+          confirmText: t('taskRunner.continue'),
           tone: 'warning',
           action: () => {
             void submitTask({ allowFullMask: true })
@@ -211,7 +230,7 @@ export async function submitTask(options: { allowFullMask?: boolean; useCurrentA
   } catch (err) {
     console.error('保存参考图失败', err)
     endBatch(batchId)
-    showToast(`保存参考图失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    showToast(t('taskRunner.couldNotSaveReferenceImage'), 'error')
     return []
   }
 
@@ -250,10 +269,10 @@ export async function submitTask(options: { allowFullMask?: boolean; useCurrentA
   }
 
   if (batchPrompts.length) {
-    useStore.getState().showToast(`已开始批量提交 ${batchPrompts.length} 条提示词`, 'success')
+    useStore.getState().showToast(t('taskRunner.submittingABatchOfPrompts', { count: batchPrompts.length }), 'success')
   } else {
     await startTask(prompt.trim())
-    useStore.getState().showToast('任务已提交', 'success')
+    useStore.getState().showToast(t('taskRunner.taskSubmitted'), 'success')
   }
 
   if (!input) {
@@ -277,28 +296,19 @@ export function waitForTaskSettled(taskId: string, batchStopped?: () => boolean)
   const isSettled = (tasks: TaskRecord[]) => {
     const task = tasks.find((item) => item.id === taskId)
     if (!task || batchStopped?.()) return true
-    if (autoRetriesQueued.has(taskId) || autoRetriesInProgress.has(taskId)) return false
     // 批量提交在断线时释放并发名额，命令行继续等待最终图片。
     return batchStopped ? task.status !== 'running' : !isTaskActive(task)
   }
   return new Promise<void>((resolve) => {
-    let unsubscribe: (() => void) | undefined
-    let waiters = taskSettledWaiters.get(taskId)
-    if (!waiters) {
-      waiters = new Set()
-      taskSettledWaiters.set(taskId, waiters)
-    }
-    const check = (tasks: TaskRecord[]) => {
-      if (!isSettled(tasks)) return
-      unsubscribe?.()
-      waiters?.delete(checkCurrent)
-      if (waiters?.size === 0) taskSettledWaiters.delete(taskId)
+    if (isSettled(useStore.getState().tasks)) {
       resolve()
+      return
     }
-    const checkCurrent = () => check(useStore.getState().tasks)
-    waiters.add(checkCurrent)
-    unsubscribe = useStore.subscribe((state) => check(state.tasks))
-    checkCurrent()
+    const unsubscribe = useStore.subscribe((state) => {
+      if (!isSettled(state.tasks)) return
+      unsubscribe()
+      resolve()
+    })
   })
 }
 
@@ -331,13 +341,15 @@ async function runBatchPrompts(batchId: symbol, prompts: string[], limit: number
   const succeeded = phases.filter((phase) => phase === 'done').length
   const failed = total - submittedIds.size + phases.filter((phase) => phase === 'error').length
   const deleted = submittedIds.size - phases.length
-  const title = pending ? '批量提交结束' : '批量生成完成'
-  const counts = [`成功 ${succeeded} 条`, failed && `失败 ${failed} 条`, pending && `待恢复 ${pending} 条`, deleted && `已删除 ${deleted} 条`]
+  const title = pending ? t('taskRunner.batchSubmitted') : t('taskRunner.batchComplete')
+  const counts = [t('taskRunner.succeeded', { succeeded }), failed && t('taskRunner.failed', { failed }), pending && t('taskRunner.pendingRecovery', { pending }), deleted && t('taskRunner.deleted', { deleted })]
   const partialFailure = submitted.some((task) => task.outputErrors?.length)
-  const summary = succeeded === total ? `${title}，${partialFailure ? '部分失败' : `共 ${total} 条`}` : `${title}：${counts.filter(Boolean).join('，')}`
-  const message = remoteCount ? `${summary}，其中 ${remoteCount} 张图片未下载` : summary
+  const summary = succeeded === total
+    ? t('taskRunner.titleValue', { title, value: partialFailure ? t('common.partiallyFailed') : t('taskRunner.total', { total }) })
+    : t('taskRunner.titleValue2', { title, value: counts.filter(Boolean).join(t('common.separator3')) })
+  const message = remoteCount ? t('taskRunner.imagesCouldNotBeDownloaded', { summary, count: remoteCount }) : summary
   useStore.getState().showToast(message, failed ? 'error' : remoteCount || partialFailure ? 'warning' : pending || deleted ? 'info' : 'success')
-  showTaskCompletionNotification(title, `${message}。`)
+  showTaskCompletionNotification(title, t('common.message', { message }))
 }
 
 /** 停止批量提交：立即结束批量状态，不再启动剩余提示词，已开始的任务继续执行 */
@@ -345,7 +357,7 @@ export function stopBatchPrompts() {
   const progress = useStore.getState().batchProgress
   if (!progress) return
   endBatch()
-  useStore.getState().showToast(`已停止批量提交，共提交 ${progress.started} / ${progress.total} 条，已开始的任务会继续完成`, 'info')
+  useStore.getState().showToast(t('taskRunner.batchStoppedAfterSubmittingOfPromptsStarted', { started: progress.started, count: progress.total }), 'info')
 }
 
 async function executeTask(taskId: string, activeProfile: ApiProfile, requestSettings: AppSettings, prepared: ReturnType<typeof prepareImageRequest>, inputImageUrls: (string | null)[]) {
@@ -419,7 +431,7 @@ async function executeTask(taskId: string, activeProfile: ApiProfile, requestSet
       if (returnedPrompts.some((prompt) => prompt?.trim() && prompt.trim() !== requestPrompt.trim())) {
         showCodexCliPrompt()
       } else if (!returnedPrompts.some((prompt) => prompt?.trim())) {
-        showCodexCliPrompt(false, '接口没有返回官方 API 会返回的部分信息')
+        showCodexCliPrompt(false, t('common.theProviderOmittedSomeResponseDetailsNormally'))
       }
     }
 
@@ -441,12 +453,12 @@ async function executeTask(taskId: string, activeProfile: ApiProfile, requestSet
     const failedCount = result.failedRequests?.length ?? 0
     const remoteCount = result.remoteOutputs?.length ?? 0
     const count = fields.outputImages.length + remoteCount
-    const completionMessage = (failedCount ? '生成完成，部分失败' : `生成完成，共 ${count} 张图片`)
-      + (remoteCount ? `，其中 ${remoteCount} 张未下载` : '')
+    const completionMessage = (failedCount ? t('taskRunner.generationFinishedWithSomeFailures') : t('taskRunner.generationCompleteImages', { count }))
+      + (remoteCount ? t('taskRunner.couldNotBeDownloaded', { remoteCount }) : '')
     // 批量任务只在整批结束时统一提示
     if (!activeBatch?.taskIds.has(taskId) && !isTaskHiddenByPrivacyMode(task)) {
       useStore.getState().showToast(completionMessage, failedCount || remoteCount ? 'warning' : 'success')
-      if (!isAgentTask(task)) showTaskCompletionNotification('图像生成完成', `${completionMessage}。`)
+      if (!isAgentTask(task)) showTaskCompletionNotification(t('common.imageGenerationComplete'), t('taskRunner.completionmessage', { completionMessage }))
     }
     const currentMask = useStore.getState().maskDraft
     if (
@@ -469,14 +481,18 @@ async function executeTask(taskId: string, activeProfile: ApiProfile, requestSet
     if (networkErrorHint && !errorMessage.includes(IMAGE_FETCH_CORS_HINT)) {
       errorMessage += `\n${networkErrorHint}`
     }
+    const automaticRetryEnabled = useStore.getState().settings.automationEnabled && !isAgentTask(latestTask)
     updateTaskInStore(taskId, {
       ...createTaskErrorPatch(latestTask, errorMessage, Date.now()),
+      autoRetryTracked: automaticRetryEnabled || latestTask.autoRetryTracked,
       ...getRawErrorPayload(err),
     })
-    const willAutoRetry = useStore.getState().autoRetryFailedTasks && !isAgentTask(task)
-    // 失败时只显示 toast；自动重试开启时不打断当前画廊。
-    if (!willAutoRetry && !activeBatch?.taskIds.has(taskId) && !isTaskHiddenByPrivacyMode(task)) useStore.getState().showToast(errorMessage, 'error')
-    if (!willAutoRetry) showTaskFailureNotification(task)
+    const failedTask = useStore.getState().tasks.find((item) => item.id === taskId)
+    const retried = automaticRetryEnabled && failedTask ? await retryTask(failedTask, { auto: true }).catch(() => false) : false
+    if (!retried) {
+      if (!activeBatch?.taskIds.has(taskId) && !isTaskHiddenByPrivacyMode(task)) useStore.getState().setDetailTaskId(taskId)
+      showTaskFailureNotification(task)
+    }
   } finally {
     if (taskRequestControllers.get(taskId) === requestController) taskRequestControllers.delete(taskId)
     if (taskExecutions.get(taskId) === execution) taskExecutions.delete(taskId)
@@ -488,124 +504,83 @@ async function executeTask(taskId: string, activeProfile: ApiProfile, requestSet
 }
 
 /** 按重试方式新建任务或覆盖原任务；Agent 对话中的任务始终新建 */
-export async function retryTask(task: TaskRecord) {
-  const state = useStore.getState()
-  const { settings, tasks } = state
-  const source = tasks.find((item) => item.id === task.id)
-  if (!source || isTaskActive(source)) return
-  const activeProfile = getActiveApiProfile(settings)
-  const inputImageUrls = source.inputImageIds.map((id, idx) => idx === 0 && source.markupImageId ? null : state.imageSourceUrls[id] ?? null)
-  const prepared = resolveImageSpec(settings, activeProfile, { ...source.params, ...source.searchPreferences }, {
-    inputImageCount: source.inputImageIds.length, hasMask: Boolean(source.maskImageId), formatPolicy: 'retry', explicitParams: {},
-    inputImageUrls,
-  })
-  if (prepared.error) {
-    state.showToast(prepared.error, 'error')
-    return
-  }
-  const overwrite = !isAgentTask(source) && (
-    settings.retryMode === 'overwriteAll' || (settings.retryMode === 'overwriteFailed' && source.status === 'error')
-  )
-  const taskId = overwrite ? source.id : genId()
-  const startedAt = Date.now()
-  const favoritePatch = !overwrite && settings.saveTasksToActiveFavoriteCollection && state.appMode === 'gallery'
-    ? getNewTaskFavoritePatch(state, getTaskFavoriteCollectionIds(source, state.defaultFavoriteCollectionId))
-    : null
-  const newTask = createRunningTask(activeProfile, prepared, {
-    id: taskId,
-    prompt: source.prompt,
-    createdAt: overwrite ? source.createdAt : startedAt,
-    startedAt,
-    inputImageIds: [...source.inputImageIds],
-    maskTargetImageId: source.maskTargetImageId ?? null,
-    maskImageId: source.maskImageId ?? null,
-    markupImageId: source.markupImageId ?? null,
-    ...(overwrite ? { sourceMode: source.sourceMode, isFavorite: source.isFavorite, favoriteCollectionIds: source.favoriteCollectionIds } : favoritePatch),
-  })
-
-  if (overwrite) {
-    clearTaskExecution(taskId)
-    useStore.getState().setTaskStreamPreview(taskId)
-  }
-  useStore.getState().setTasks(overwrite
-    ? tasks.map((item) => item.id === taskId ? newTask : item)
-    : [newTask, ...tasks])
-  await putTask(newTask)
-  if (overwrite) {
-    void deleteUnreferencedImageIds([
-      ...source.outputImages,
-      ...(source.transparentOriginalImages ?? []),
-      ...(source.streamPartialImageIds ?? []),
-    ])
-  }
-
-  executeTask(taskId, activeProfile, createSettingsForApiProfile(settings, activeProfile), prepared, inputImageUrls)
-}
-
-/** 自动化模式下原位重试：保留任务 ID 与首次创建时间，网格不会跳位。 */
-async function autoRetryFailedTask(taskId: string) {
-  if (autoRetriesInProgress.has(taskId)) return
-  autoRetriesInProgress.add(taskId)
+export async function retryTask(task: TaskRecord, options: { auto?: boolean } = {}): Promise<boolean> {
+  if (retryingTaskIds.has(task.id)) return false
+  retryingTaskIds.add(task.id)
   try {
     const state = useStore.getState()
-    const source = state.tasks.find((item) => item.id === taskId)
-    if (!state.autoRetryFailedTasks || !source || source.status !== 'error' || source.finishedAt === null
-      || source.error === AGENT_STOPPED_MESSAGE || isAgentTask(source) || source.asyncJob?.recoverable) return
-    const activeProfile = source.apiProfileId ? getTaskApiProfile(state.settings, source) : getActiveApiProfile(state.settings)
-    if (!activeProfile || (source.apiProvider && activeProfile.provider !== source.apiProvider)) {
-      state.showToast('自动重试失败：原任务使用的 API 配置已不可用', 'error')
-      return
-    }
-    const inputImageUrls = source.inputImageIds.map((id, index) => index === 0 && source.markupImageId ? null : state.imageSourceUrls[id] ?? null)
-    const prepared = resolveImageSpec(state.settings, activeProfile, { ...source.params, ...source.searchPreferences }, {
-      inputImageCount: source.inputImageIds.length, hasMask: Boolean(source.maskImageId), formatPolicy: 'retry', explicitParams: {}, inputImageUrls,
+    const { settings, tasks } = state
+    const source = tasks.find((item) => item.id === task.id)
+    if (!source || isTaskActive(source) || options.auto && (!settings.automationEnabled || isAgentTask(source))) return false
+    const activeProfile = options.auto ? getTaskApiProfile(settings, source) : getActiveApiProfile(settings)
+    if (!activeProfile) return false
+    const inputImageUrls = source.inputImageIds.map((id, idx) => idx === 0 && source.markupImageId ? null : state.imageSourceUrls[id] ?? null)
+    const prepared = resolveImageSpec(settings, activeProfile, { ...source.params, ...source.searchPreferences }, {
+      inputImageCount: source.inputImageIds.length, hasMask: Boolean(source.maskImageId), formatPolicy: 'retry', explicitParams: {},
+      inputImageUrls,
     })
-    if (prepared.error) { state.showToast(`自动重试失败：${prepared.error}`, 'error'); return }
+    if (prepared.error) {
+      state.showToast(prepared.error, 'error')
+      return false
+    }
+    const overwrite = Boolean(options.auto) || !isAgentTask(source) && (
+      settings.retryMode === 'overwriteAll' || (settings.retryMode === 'overwriteFailed' && source.status === 'error')
+    )
+    const taskId = overwrite ? source.id : genId()
     const startedAt = Date.now()
-    const retry = {
-      ...createRunningTask(activeProfile, prepared, {
-        id: source.id, prompt: source.prompt, createdAt: source.createdAt, startedAt,
-        inputImageIds: [...source.inputImageIds], maskTargetImageId: source.maskTargetImageId ?? null,
-        maskImageId: source.maskImageId ?? null, markupImageId: source.markupImageId ?? null,
-        sourceMode: source.sourceMode, isFavorite: source.isFavorite, favoriteCollectionIds: source.favoriteCollectionIds,
-      }),
-      params: source.params, searchPreferences: source.searchPreferences, galleryViewed: false,
-      autoRetryNoticeUntil: startedAt + 1000,
-      retryFailureCount: getPreviousFailureCount(source.retryFailureCount) + 1,
-      retrySuccessCount: getPreviousSuccessCount(source.retrySuccessCount),
+    const favoritePatch = !overwrite && settings.saveTasksToActiveFavoriteCollection && state.appMode === 'gallery'
+      ? getNewTaskFavoritePatch(state, getTaskFavoriteCollectionIds(source, state.defaultFavoriteCollectionId))
+      : null
+    const newTask = createRunningTask(activeProfile, prepared, {
+      id: taskId,
+      prompt: source.prompt,
+      createdAt: overwrite ? source.createdAt : startedAt,
+      startedAt,
+      inputImageIds: [...source.inputImageIds],
+      maskTargetImageId: source.maskTargetImageId ?? null,
+      maskImageId: source.maskImageId ?? null,
+      markupImageId: source.markupImageId ?? null,
+      ...(overwrite ? { sourceMode: source.sourceMode, isFavorite: source.isFavorite, favoriteCollectionIds: source.favoriteCollectionIds } : favoritePatch),
+    })
+    newTask.viewed = false
+    newTask.autoRetryTracked = Boolean(options.auto)
+    newTask.autoRetryFailures = overwrite ? source.autoRetryFailures : undefined
+    newTask.lastAutoRetryAt = options.auto ? startedAt : source.lastAutoRetryAt
+
+    if (overwrite) {
+      clearTaskExecution(taskId)
+      useStore.getState().setTaskStreamPreview(taskId)
     }
-    clearTaskExecution(source.id)
-    await commitTaskDeletion([source.id], [getPersistableTask(retry)], [])
-    const latest = useStore.getState()
-    const latestSource = latest.tasks.find((item) => item.id === source.id)
-    if (!latest.autoRetryFailedTasks || !latestSource || latestSource.status !== 'error') {
-      if (latestSource) await putTask(latestSource)
-      else await deleteStoredTask(source.id)
-      return
+    useStore.getState().setTasks(overwrite
+      ? tasks.map((item) => item.id === taskId ? newTask : item)
+      : [newTask, ...tasks])
+    try {
+      await putTask(newTask)
+    } catch (err) {
+      updateTaskInStore(taskId, {
+        ...createTaskErrorPatch(newTask, err instanceof Error ? err.message : String(err), Date.now()),
+        autoRetryTracked: newTask.autoRetryTracked,
+      })
+      return false
     }
-    latest.setTaskStreamPreview(source.id)
-    latest.setTasks(latest.tasks.map((item) => item.id === source.id ? retry : item))
-    if (activeBatch) activeBatch.taskIds.add(source.id)
-    void deleteUnreferencedImageIds([...source.outputImages, ...(source.transparentOriginalImages ?? []), ...(source.streamPartialImageIds ?? [])])
-    executeTask(retry.id, activeProfile, createSettingsForApiProfile(state.settings, activeProfile), prepared, inputImageUrls)
-  } catch (error) {
-    console.error('自动重试失败', error)
-    useStore.getState().showToast('自动重试失败，任务记录已保留', 'error')
+    if (overwrite) {
+      void deleteUnreferencedImageIds([
+        ...source.outputImages,
+        ...(source.transparentOriginalImages ?? []),
+        ...(source.streamPartialImageIds ?? []),
+      ])
+    }
+
+    executeTask(taskId, activeProfile, createSettingsForApiProfile(settings, activeProfile), prepared, inputImageUrls)
+    return true
   } finally {
-    autoRetriesInProgress.delete(taskId)
-    notifyTaskSettledWaiters(taskId)
+    retryingTaskIds.delete(task.id)
   }
 }
 
-setFinalGalleryTaskFailureHandler((taskId) => {
-  if (!useStore.getState().autoRetryFailedTasks || autoRetriesInProgress.has(taskId) || autoRetriesQueued.has(taskId)) return
-  autoRetriesQueued.add(taskId)
-  queueMicrotask(() => {
-    autoRetriesQueued.delete(taskId)
-    const retry = autoRetryFailedTask(taskId)
-    notifyTaskSettledWaiters(taskId)
-    void retry
-  })
+setAutomaticRetryHandler(async (taskId) => {
+  const task = useStore.getState().tasks.find((item) => item.id === taskId)
+  return task ? retryTask(task, { auto: true }) : false
 })
 
 export async function reuseConfig(task: TaskRecord) {
@@ -630,7 +605,7 @@ export async function reuseConfig(task: TaskRecord) {
   const matchedProfile = taskProfile && (!isPresetConfigOnlyEnabled() || isPresetProfile(taskProfile.id)) ? taskProfile : null
   const temporaryProfile = matchedProfile?.id !== currentProfile.id ? matchedProfile : null
   const missingReusedProfile = normalizedSettings.reuseTaskApiProfileTemporarily && !matchedProfile
-  const taskProfileName = matchedProfile?.name || getTaskApiProfileName(task)
+  const taskProfileName = matchedProfile ? getApiProfileDisplayName(matchedProfile) : getTaskApiProfileName(task)
   // 复用当前配置时，任务所用模型仍在模型列表中则同步切换首页选中的模型；临时复用其他配置时模型只随复用状态生效
   const currentProfileRecord = normalizedSettings.profiles.find((item) => item.id === currentProfile.id)
   if (!temporaryProfile && task.apiModel && currentProfileRecord && currentProfileRecord.selectedModel !== task.apiModel && splitModelList(currentProfileRecord.model).includes(task.apiModel)) {
@@ -663,7 +638,7 @@ export async function reuseConfig(task: TaskRecord) {
   if (missingReusedProfile) {
     setConfirmDialog(createMissingReusedProfileDialog(
       taskProfileName,
-      currentProfile.name,
+      currentProfile,
       () => {
         void submitTask({ useCurrentApiProfileWhenReusedMissing: true })
       },
@@ -673,8 +648,8 @@ export async function reuseConfig(task: TaskRecord) {
 
   showToast(
     temporaryProfile
-      ? `已临时复用该任务的 API 配置「${temporaryProfile.name}」`
-      : '已复用配置到输入框',
+      ? t('taskRunner.temporarilyUsingTheTaskSApiConfiguration', { name: getApiProfileDisplayName(temporaryProfile) })
+      : t('taskRunner.taskSettingsRestored'),
     'success',
   )
 }
@@ -692,5 +667,5 @@ export async function editOutputs(task: TaskRecord) {
     addInputImage(image)
     added++
   }
-  showToast(`已添加 ${added} 张输出图到输入`, 'success')
+  showToast(t('taskRunner.addedOutputImagesAsReferences', { count: added }), 'success')
 }

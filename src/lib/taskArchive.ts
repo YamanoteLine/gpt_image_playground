@@ -1,7 +1,6 @@
 import { Zip, ZipDeflate, ZipPassThrough, strToU8 } from 'fflate'
 
 import type { TaskRecord } from '../types'
-import { getPreviousFailureCount, getPreviousSuccessCount, getTaskFailureCount } from './promptSuccessStats'
 import { dataUrlToBytes, getImageExtension } from './dataUrl'
 import { getImageFile } from './dbTauri'
 import { getStoredImageRecord } from './imageBlob'
@@ -214,6 +213,10 @@ function renderArchiveHtml(manifest: TaskArchiveManifest) {
     .prompt-stats{display:flex;align-items:center;gap:7px;margin-top:8px;color:#9aa8bc;font-size:10px}.prompt-stats strong{color:#6ee7ae;font-size:11px}.prompt-open{margin-top:8px;padding:5px 9px;border-radius:8px;font-size:10px}
     .empty{border-color:#344158;background:#101827;color:#9aa8bc}.empty-title{color:#d1d8e5}.empty-hint{color:#95a1b5}
     .prompt-modal[hidden]{display:none}.prompt-modal{position:fixed;inset:0;z-index:30;display:flex;align-items:center;justify-content:center;padding:18px;background:#030712c9;backdrop-filter:blur(8px)}.prompt-modal-card{display:flex;width:min(760px,100%);max-height:min(82vh,760px);flex-direction:column;overflow:hidden;border:1px solid #344158;border-radius:18px;background:#111a29;box-shadow:0 24px 80px #0009}.prompt-modal-head{display:flex;align-items:center;gap:12px;border-bottom:1px solid #27334a;padding:14px 16px}.prompt-modal-title{min-width:0;flex:1;color:#edf2fb;font-size:14px;font-weight:650}.prompt-modal-actions{display:flex;gap:7px}.prompt-modal-body{margin:0;overflow:auto;padding:16px;color:#d5deeb;font:12px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}.prompt-modal button{cursor:pointer}
+    :root{font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-synthesis:none;text-rendering:optimizeLegibility}
+    .topbar-inner{padding-top:24px;padding-bottom:20px}.title{font-size:25px;letter-spacing:-.035em}.subtitle{margin-top:6px;font-size:13px}.summary{padding:7px 11px;border:1px solid #344a6b;border-radius:10px;background:#17263b;color:#b9d2ff;font-size:11px}
+    main{margin-top:22px}.toolbar{top:86px;padding:9px;border-radius:14px}.search{height:44px}.task{border-radius:18px;background:linear-gradient(145deg,#141e2e,#101827);box-shadow:0 8px 28px #0003}.task:hover{transform:translateY(-1px);border-color:#49638e;box-shadow:0 14px 34px #0005}.task-model{font-size:13px}.task-section{margin-top:15px}.section-title{text-transform:uppercase;letter-spacing:.08em}.image-button{border-color:#303e55;border-radius:13px;background:radial-gradient(ellipse at 50% 35%,#26334a,#101725 76%)}.image-button:focus-visible,.view-button:focus-visible,.page-button:focus-visible,.copy-button:focus-visible,.prompt-open:focus-visible{outline:2px solid #8ab4ff;outline-offset:2px}.image-button img{transition:transform .2s ease}.image-button:hover img{transform:scale(1.025)}.prompt{margin-top:16px;padding-top:13px}.prompt summary{font-size:12px}.prompt-text{background:#0b1320;border-radius:12px}.prompt-stats{padding:7px 9px;border:1px solid #273c35;border-radius:9px;background:#10231f}.prompt-open{margin-top:9px}.empty{margin:12px 0;border-radius:20px}
+    @media(max-width:760px){.topbar-inner{padding-top:15px;padding-bottom:12px}.title{font-size:19px}.summary{padding:5px 7px}.toolbar{top:72px}.task:hover{transform:none}.image-button:hover img{transform:none}}
     @media(max-width:760px){.topbar-inner,main{width:calc(100% - 24px)}.archive-grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,280px),1fr))}.archive-grid .image-card{width:118px}.archive-grid .image-button{height:94px}.archive-grid .references .image-card{width:68px}.archive-grid .references .image-button{height:56px}}
   </style>
 </head>
@@ -505,9 +508,9 @@ export async function buildTaskArchive(tasks: TaskRecord[], options: TaskArchive
       id: task.id,
       prompt: task.prompt,
       status: task.status,
-      currentFailure: getTaskFailureCount(task) > getPreviousFailureCount(task.retryFailureCount),
-      retryFailureCount: getPreviousFailureCount(task.retryFailureCount),
-      retrySuccessCount: getPreviousSuccessCount(task.retrySuccessCount),
+      currentFailure: task.status === 'error' && task.finishedAt != null && !task.autoRetryFailures,
+      retryFailureCount: task.autoRetryFailures ?? 0,
+      retrySuccessCount: 0,
       sourceMode: task.sourceMode ?? 'gallery',
       ...(task.apiProvider ? { apiProvider: task.apiProvider } : {}),
       ...(task.apiProfileName ? { apiProfileName: task.apiProfileName } : {}),

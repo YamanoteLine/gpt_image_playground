@@ -1,8 +1,10 @@
 import { useRef, useEffect, useCallback, useState, useMemo, useLayoutEffect } from 'react'
+import { t, translateMessage, useLanguage } from '../lib/i18n'
 import { useStore, submitTask, submitAgentMessage, stopAgentResponse } from '../store'
-import { getInputImageProfile, resolveImageSpec } from '../domain/image'
-import { createSettingsForApiProfile, getActiveApiProfile, getAgentImageApiProfile } from '../store/settingsSchema'
-import { getApiProfileModelGroups } from '../providers/profileConfig'
+import { getInputImageProfile, isAgentTextModel, resolveImageSpec } from '../domain/image'
+import { createSettingsForApiProfile, getActiveApiProfile, getAgentImageApiProfile, getAgentTextApiProfile } from '../store/settingsSchema'
+import { getApiProfileModelGroups, getCustomProviderDefinition, resolveApiProfileModel } from '../providers/profileConfig'
+import { getAgentTextModelUnsupportedReason, getHybridPreferredImageModel, getImageProfileUnsupportedReason } from '../lib/modelSupportHelpers'
 import { getInputImageUrls } from '../lib/inputImages'
 import { splitBatchPrompts } from '../lib/batchPrompts'
 import { suppressGlobalClicks } from '../lib/clickSuppression'
@@ -27,7 +29,8 @@ function useIsMobile() {
   return isMobile
 }
 
-export default function InputBar() {
+export default function InputBar({ suspendDragUpload = false }: { suspendDragUpload?: boolean }) {
+  useLanguage()
   const prompt = useStore((s) => s.prompt)
   const appMode = useStore((s) => s.appMode)
   const inputImages = useStore((s) => s.inputImages)
@@ -50,7 +53,7 @@ export default function InputBar() {
   const cardRef = useRef<HTMLDivElement>(null)
   const imagesRef = useRef<HTMLDivElement>(null)
   const editorRef = useRef<PromptMentionEditorHandle>(null)
-  const { isDragging, handleFileUpload } = useImageUpload()
+  const { isDragging, handleFileUpload } = useImageUpload(suspendDragUpload)
   const [promptExpanded, setPromptExpanded] = useState(false)
   const [promptExpandedTop, setPromptExpandedTop] = useState(0)
   const [submitHover, setSubmitHover] = useState(false)
@@ -128,6 +131,22 @@ export default function InputBar() {
   const visibleModelGroups = useMemo(() => (
     getApiProfileModelGroups(settings, activeProfile.id, canSwitchProfile)
   ), [settings, activeProfile.id, canSwitchProfile])
+  const getModelUnsupportedReason = useCallback((profileId: string, model: string) => {
+    const profile = settings.profiles.find((item) => item.id === profileId)
+    if (!profile) return null
+    const customProvider = getCustomProviderDefinition(settings, profile.provider)
+    if (appMode === 'agent' && settings.agentApiConfigMode !== 'hybrid') {
+      return getAgentTextModelUnsupportedReason(profile, model, settings.agentApiConfigMode, customProvider)
+    }
+    const resolved = resolveApiProfileModel(profile, model, customProvider)
+    const reason = getImageProfileUnsupportedReason(resolved, { customProvider })
+    if (reason) return reason
+    if (appMode === 'agent' && settings.agentApiConfigMode === 'hybrid'
+      && isAgentTextModel(model) && getHybridPreferredImageModel(profile, customProvider)) {
+      return '当前配置已包含图像模型，混合模式将优先使用图像模型'
+    }
+    return null
+  }, [settings, appMode])
   const handleModelChange = useCallback((model: string) => {
     // 临时复用其他配置时只切换本次复用的模型，不改动该配置记住的选择
     if (isTemporarilyReusedProfile) {
@@ -164,31 +183,52 @@ export default function InputBar() {
   const imageSpec = useMemo(() => resolveImageSpec(effectiveSettings, activeProfile, params, {
     inputImageCount: inputImages.length, inputImageUrls: appMode === 'gallery' ? getInputImageUrls(inputImages, imageSourceUrls) : undefined, hasMask, agent: appMode === 'agent', formatPolicy: 'draft',
   }), [effectiveSettings, activeProfile, params, inputImages, imageSourceUrls, hasMask, appMode])
+  const unsupportedModelReason = useMemo(() => {
+    if (appMode !== 'agent') return null
+    const textProfile = getAgentTextApiProfile(settings)
+    if (textProfile) {
+      // resolveApiProfileModel 会将多模型 Responses 配置中选中的图像模型降级为 images，校验文本能力需保留原配置的 apiMode
+      const rawTextProfile = !isAgentTextModel(textProfile.model)
+        ? settings.profiles.find((item) => item.id === textProfile.id && item.provider === textProfile.provider)
+        : undefined
+      const textCustomProvider = getCustomProviderDefinition(settings, textProfile.provider)
+      const textReason = getAgentTextModelUnsupportedReason(rawTextProfile ?? textProfile, textProfile.model, settings.agentApiConfigMode, textCustomProvider)
+      if (textReason) return textReason
+    }
+    const imageProfile = getAgentImageApiProfile(settings)
+    if (imageProfile) {
+      const imageCustomProvider = getCustomProviderDefinition(settings, imageProfile.provider)
+      const imageReason = getImageProfileUnsupportedReason(imageProfile, { customProvider: imageCustomProvider })
+      if (imageReason) return imageReason
+    }
+    return null
+  }, [appMode, settings])
   const maskDisabledReason = maskDraft ? imageSpec.output.maskDisabledReason : undefined
   const loadingImages = inputImages.some((img) => !img.dataUrl)
   const inputImageLimit = imageSpec.output.inputImageLimit
   const inputLimitHint = inputImageLimit === 0
-    ? `${params.output_format.toUpperCase()} 输出不支持参考图，请移除参考图或切换格式`
-    : `超出当前模型的 ${inputImageLimit} 张参考图上限，请移除超限图片或切换模型后提交`
+    ? t('inputBar.outputDoesNotSupportReferenceImagesRemove', { value: params.output_format.toUpperCase() })
+    : t('inputBar.thisModelAcceptsUpToReferenceImages', { count: inputImageLimit })
   const batchEnabled = appMode === 'gallery' && settings.showBatchPrompt && settings.batchPromptEnabled
   // 批量进行中始终在画廊显示入口，以便查看进度和停止
   const showBatch = appMode === 'gallery' && (settings.showBatchPrompt || batchRunning)
   const batchPromptCount = useMemo(() => batchEnabled ? splitBatchPrompts(prompt).length : 0, [batchEnabled, prompt])
   const submitButtonAriaLabel = activeAgentIsRunning
-    ? '停止生成'
+    ? t('inputBar.stopGeneration')
     : hasSubmitApiConfig
-    ? maskDraft ? '遮罩编辑' : batchEnabled ? `批量生成 ${batchPromptCount} 条` : '生成图像'
-    : '请先配置 API'
-  const submitDisabledReason = imageSpec.error ?? (!hasSubmitApiConfig ? '尚未完成 API 配置，请在右上角设置中进行'
-    : loadingImages ? '正在读取参考图'
+    ? maskDraft ? t('inputBar.editWithMask') : batchEnabled ? t('inputBar.generateBatch', { batchPromptCount }) : t('inputBar.generateImage')
+    : t('inputBar.configureApiFirst')
+  const submitValidationError = unsupportedModelReason ?? imageSpec.error
+  const submitDisabledReason = !hasSubmitApiConfig ? t('inputBar.openSettingsInTheUpperRightCorner')
+    : submitValidationError != null ? translateMessage(submitValidationError) : (loadingImages ? t('inputBar.loadingReferenceImages')
     : !batchRunning ? ''
-    : appMode === 'agent' ? '画廊批量任务进行中，请等待完成或回到画廊停止后再提交' : '批量任务进行中，请等待完成或停止后再提交')
+    : appMode === 'agent' ? t('inputBar.aGalleryBatchIsRunningWaitFor') : t('inputBar.aBatchIsRunningWaitForIt'))
   const canSubmit = Boolean(prompt.trim() && !activeAgentIsRunning && !submitDisabledReason)
-  const submitTooltipText = activeAgentIsRunning ? '停止生成' : submitDisabledReason
+  const submitTooltipText = activeAgentIsRunning ? t('inputBar.stopGeneration') : submitDisabledReason
   const showSubmitTooltip = submitHover && Boolean(submitTooltipText)
   const promptPlaceholder = batchEnabled
-    ? '每条提示词之间空两行分隔，可输入 @ 来指定参考图...'
-    : '描述你想生成的图片，可输入 @ 来指定参考图...'
+    ? t('inputBar.leaveTwoBlankLinesBetweenPromptsEnter')
+    : t('inputBar.describeTheImageYouWantToGenerate')
   const submitCurrentMode = useCallback(() => {
     if (appMode === 'agent') {
       void submitAgentMessage()
@@ -199,11 +239,9 @@ export default function InputBar() {
   const stopActiveAgentResponse = useCallback(() => {
     stopAgentResponse(activeAgentConversationId)
   }, [activeAgentConversationId])
-  const sizeOptions = imageSpec.controls.size.options
-  const autoSizeReason = imageSpec.sizePolicy.mode === 'seedream' && sizeOptions?.slice(1).some((option) => !option.disabledReason)
-    ? undefined : sizeOptions?.[0]?.disabledReason
 
-  const uploadImageTooltipText = '添加图片'
+  const autoSizeReason = imageSpec.controls.size.options?.[0]?.disabledReason
+  const uploadImageTooltipText = t('inputBar.addImage')
   useEffect(() => {
     if (Object.keys(imageSpec.draftChanges).length) setParams(imageSpec.draftChanges)
   }, [imageSpec.draftChanges, setParams])
@@ -294,51 +332,51 @@ export default function InputBar() {
       </button>
 
       {showUploadMenu && (
-        <div className={`absolute bottom-full ${isMobile ? 'left-0' : 'right-0'} mb-2 w-32 bg-popover rounded-xl shadow-lg border border-line overflow-hidden z-50 animate-in fade-in slide-in-from-bottom-2 duration-200`}>
+        <div className={`absolute bottom-full ${isMobile ? 'left-0' : 'right-0'} mb-2 min-w-32 w-max bg-popover rounded-xl shadow-lg border border-line overflow-hidden z-50 animate-in fade-in slide-in-from-bottom-2 duration-200`}>
           {isMobile && (
             <button
-              className="w-full px-4 py-3 text-left text-sm text-fg-body hover:bg-fill flex items-center gap-2 transition-colors"
+              className="w-full whitespace-nowrap px-4 py-3 text-left text-sm text-fg-body hover:bg-fill flex items-center gap-2 transition-colors"
               onClick={() => {
                 setShowUploadMenu(false)
                 cameraInputRef.current?.click()
               }}
             >
-              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z" />
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 13a3 3 0 11-6 0 3 3 0 016 0z" />
               </svg>
-              拍照
+              {t('inputBar.takePhoto')}
             </button>
           )}
           <button
-            className="w-full px-4 py-3 text-left text-sm text-fg-body hover:bg-fill flex items-center gap-2 transition-colors"
+            className="w-full whitespace-nowrap px-4 py-3 text-left text-sm text-fg-body hover:bg-fill flex items-center gap-2 transition-colors"
             onClick={() => {
               setShowUploadMenu(false)
               fileInputRef.current?.click()
             }}
           >
-            <ImportIcon className="w-4 h-4" />
-            上传图片
+            <ImportIcon className="w-4 h-4 shrink-0" />
+            {t('inputBar.uploadImage')}
           </button>
           <button
-            className="w-full px-4 py-3 text-left text-sm text-fg-body hover:bg-fill flex items-center gap-2 transition-colors"
+            className="w-full whitespace-nowrap px-4 py-3 text-left text-sm text-fg-body hover:bg-fill flex items-center gap-2 transition-colors"
             onClick={() => {
               setShowUploadMenu(false)
               setShowAddImageUrls(true)
             }}
           >
-            <LinkIcon className="w-4 h-4" />
-            添加链接
+            <LinkIcon className="w-4 h-4 shrink-0" />
+            {t('common.addLinks')}
           </button>
           <button
-            className="w-full px-4 py-3 text-left text-sm text-fg-body hover:bg-fill flex items-center gap-2 transition-colors"
+            className="w-full whitespace-nowrap px-4 py-3 text-left text-sm text-fg-body hover:bg-fill flex items-center gap-2 transition-colors"
             onClick={() => {
               setShowUploadMenu(false)
               setSketchBoard({ baseImageSrc: null })
             }}
           >
-            <SketchIcon className="w-4 h-4" />
-            画板
+            <SketchIcon className="w-4 h-4 shrink-0" />
+            {t('common.sketchBoard')}
           </button>
         </div>
       )}
@@ -420,6 +458,7 @@ export default function InputBar() {
                   spec={imageSpec}
                   activeProfile={activeProfile}
                   modelGroups={visibleModelGroups}
+                  getModelUnsupportedReason={getModelUnsupportedReason}
                   canSwitchProfile={canSwitchProfile}
                   onModelChange={handleModelPick}
                   onOpenSettings={openApiSettings}
@@ -461,7 +500,7 @@ export default function InputBar() {
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 7l5 5m0 0l-5 5m5-5H6" />
                     </svg>
                   )}
-                  <span className="sm:hidden">{activeAgentIsRunning ? '停止生成' : maskDraft ? '遮罩编辑' : batchEnabled ? `批量生成 ${batchPromptCount} 条` : '生成图像'}</span>
+                  <span className="sm:hidden">{activeAgentIsRunning ? t('inputBar.stopGeneration') : maskDraft ? t('inputBar.editWithMask') : batchEnabled ? t('inputBar.generateBatch', { batchPromptCount }) : t('inputBar.generateImage')}</span>
                 </button>
               </div>
             </div>

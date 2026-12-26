@@ -4,6 +4,7 @@ import type { ApiProfile, AppSettings, CustomProviderDefinition, ZipDownloadRout
 import { useDialogLayer } from '../hooks/useDialogLayer'
 import { useSettingsDataTransfer } from '../lib/dataProgress'
 import { isApiProxyAvailable, isApiProxyLocked, readClientDevProxyConfig } from '../lib/devProxy'
+import { t, useLanguage } from '../lib/i18n'
 import { isTauri } from '../lib/platform'
 import { isPresetProfileLocked } from '../lib/presetConfig'
 import { isProfileApiProxyEligible, isSameModelListConnection, prepareSettingsForCommit } from '../lib/settingsActions'
@@ -18,16 +19,17 @@ import ApiSettingsTab from './settings/ApiSettingsTab'
 import AppearanceSettingsTab from './settings/AppearanceSettingsTab'
 import CustomProviderModal from './settings/CustomProviderModal'
 import DataSettingsTab, { DEFAULT_DATA_OPTIONS } from './settings/DataSettingsTab'
-import FontLicensesModal from './settings/FontLicensesModal'
 import GeneralSettingsTab from './settings/GeneralSettingsTab'
 import ModelListModal from './settings/ModelListModal'
 import ProfileImportUrlModal from './settings/ProfileImportUrlModal'
 import SettingsNavigation from './settings/SettingsNavigation'
 import SkillSettingsSection from './settings/SkillSettingsSection'
 import SyncSettingsTab from './settings/SyncSettingsTab'
+import ThirdPartyLicensesModal from './settings/ThirdPartyLicensesModal'
 import ZipDownloadRouteModal from './settings/ZipDownloadRouteModal'
 
 export default function SettingsModal() {
+  useLanguage()
   const showSettings = useStore((s) => s.showSettings)
   const settingsTabRequest = useStore((s) => s.settingsTabRequest)
   const setShowSettings = useStore((s) => s.setShowSettings)
@@ -44,8 +46,8 @@ export default function SettingsModal() {
   const draftRef = useRef(draft)
   draftRef.current = draft
   const [showZipDownloadRouteManager, setShowZipDownloadRouteManager] = useState(false)
-  const [modelListProfile, setModelListProfile] = useState<(ApiProfile & { modelList?: CustomProviderDefinition['modelList'] }) | null>(null)
-  const [showFontLicenses, setShowFontLicenses] = useState(false)
+  const [showThirdPartyLicenses, setShowThirdPartyLicenses] = useState(false)
+  const [modelListProfile, setModelListProfile] = useState<(ApiProfile & { modelList?: CustomProviderDefinition['modelList']; customProvider?: CustomProviderDefinition | null }) | null>(null)
   const [providerEditor, setProviderEditor] = useState<{ provider: CustomProviderDefinition | null } | null>(null)
   const [activeTab, setActiveTab] = useState<SettingsTab>('api')
   const [dataOptions, setDataOptions] = useState(DEFAULT_DATA_OPTIONS)
@@ -189,12 +191,12 @@ export default function SettingsModal() {
     dataTransferToastAtRef.current = now
     showToast(
       dataTransferMode === 'export'
-        ? '正在导出'
+        ? t('settingsModal.exporting')
         : dataTransferMode === 'sync'
-          ? '正在同步'
+          ? t('settingsModal.syncing')
           : dataTransferMode === 'clear'
-            ? '正在清除数据'
-            : '正在导入',
+            ? t('settingsModal.clearingData')
+            : t('settingsModal.importing'),
       'info',
     )
   }
@@ -258,14 +260,14 @@ export default function SettingsModal() {
         <div className="flex items-center justify-between shrink-0 p-5 border-b border-line">
           <h3 className="text-base font-bold text-fg flex items-center gap-2">
             <SettingsIcon className="w-5 h-5 text-blue-500" />
-            设置
+            {t('common.settings')}
           </h3>
           <div className="flex items-center gap-3">
             <span className="text-sm text-fg-faint font-mono select-none">v{__APP_VERSION__}</span>
             <button
               onClick={handleClose}
               className="modal-close"
-              aria-label="关闭"
+              aria-label={t('common.close')}
             >
               <CloseIcon className="h-5 w-5" />
             </button>
@@ -313,6 +315,7 @@ export default function SettingsModal() {
                     ...activeProfile,
                     apiProxy: proxy.available && proxy.checked,
                     modelList: providerAdapter.customProvider?.modelList,
+                    customProvider: providerAdapter.customProvider,
                   })}
                   onCopyImportUrl={setCopyImportUrlProfile}
                 />
@@ -336,7 +339,7 @@ export default function SettingsModal() {
 
               {activeTab === 'skill' && isTauri && <SkillSettingsSection />}
 
-              {activeTab === 'about' && <AboutSettingsTab onOpenFontLicenses={() => setShowFontLicenses(true)} />}
+              {activeTab === 'about' && <AboutSettingsTab onOpenThirdPartyLicenses={() => setShowThirdPartyLicenses(true)} />}
             </div>
           </div>
         </div>
@@ -345,6 +348,7 @@ export default function SettingsModal() {
       {modelListProfile && (
         <ModelListModal
           profile={modelListProfile}
+          customProvider={modelListProfile.customProvider}
           mapping={modelListProfile.modelList}
           onClose={() => setModelListProfile(null)}
           onSave={(models) => {
@@ -362,11 +366,7 @@ export default function SettingsModal() {
         />
       )}
 
-      {showFontLicenses && (
-        <FontLicensesModal
-          onClose={() => setShowFontLicenses(false)}
-        />
-      )}
+      {showThirdPartyLicenses && <ThirdPartyLicensesModal onClose={() => setShowThirdPartyLicenses(false)} />}
 
       {providerEditor && (
         <CustomProviderModal

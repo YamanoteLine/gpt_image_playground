@@ -4,6 +4,9 @@ import { calculateImageSize, getActualRatioAndResolution, normalizeCodexCliImage
 describe('calculateImageSize', () => {
   it('uses common 16:9 display resolutions for the built-in tiers', () => {
     expect(calculateImageSize('1K', '16:9')).toBe('1280x720')
+    expect(calculateImageSize('1.5K', '2:3')).toBe('1024x1536')
+    expect(calculateImageSize('1.5K', '9:16')).toBe('944x1664')
+    expect(calculateImageSize('1.5K', '1:1')).toBe('1248x1248')
     expect(calculateImageSize('2K', '16:9')).toBe('2560x1440')
     expect(calculateImageSize('4K', '16:9')).toBe('3840x2160')
   })
@@ -54,6 +57,13 @@ describe('getActualRatioAndResolution', () => {
     expect(getActualRatioAndResolution('5504x3072', { aspect_ratio: '16:9', resolution: '2K' })).toEqual({ aspect_ratio: '16:9', resolution: '4K' })
   })
 
+  it.each([
+    ['3840x2160', '16:9'], ['2880x2880', '1:1'], ['2160x3840', '9:16'],
+  ])('按 Seedream 基准边长识别 %s 的实际档位', (size, aspect_ratio) => {
+    expect(getActualRatioAndResolution(size, { resolution: '2K' }, 'seedream')).toEqual({ aspect_ratio, resolution: '4K' })
+    expect(getActualRatioAndResolution(size, { resolution: '4K' }).resolution).toBe('3K')
+  })
+
   it('keeps requested values within rounding differences', () => {
     expect(getActualRatioAndResolution('1184x864', { aspect_ratio: '4:3', resolution: '1K' })).toEqual({ aspect_ratio: '4:3', resolution: '1K' })
     expect(getActualRatioAndResolution('2730x1536', { aspect_ratio: '16:9', resolution: '2K' })).toEqual({ aspect_ratio: '16:9', resolution: '2K' })
@@ -79,5 +89,7 @@ describe('getActualRatioAndResolution', () => {
       expect(getActualRatioAndResolution('1770x1770', { resolution }).resolution).toBe('1.5K')
       expect(getActualRatioAndResolution('2496x1664', { resolution }).resolution).toBe('2K')
     }
+    expect(getActualRatioAndResolution('8192x8192', { aspect_ratio: '1:1', resolution: '8K' })).toEqual({ aspect_ratio: '1:1', resolution: '8K' })
+    expect(getActualRatioAndResolution('10880x6144', { aspect_ratio: '16:9', resolution: '4K' })).toEqual({ aspect_ratio: '16:9', resolution: '8K' })
   })
 })

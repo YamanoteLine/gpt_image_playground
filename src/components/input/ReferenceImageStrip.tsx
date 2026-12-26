@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
+import { t, translateMessage, useLanguage } from '../../lib/i18n'
 import { useStore } from '../../store'
 import { getImageComments } from '../../lib/promptImageMentions'
 import { createMaskPreviewDataUrl } from '../../lib/canvasImage'
@@ -23,6 +24,7 @@ interface Props {
 export default function ReferenceImageStrip({
   imagesRef, isMobile, mobileCollapsed, inputImageLimit, inputLimitHint, maskDisabledReason, onInsertMention,
 }: Props) {
+  useLanguage()
   const prompt = useStore((s) => s.prompt)
   const inputImages = useStore((s) => s.inputImages)
   const removeInputImage = useStore((s) => s.removeInputImage)
@@ -40,7 +42,12 @@ export default function ReferenceImageStrip({
   const imageTouchDragRef = useRef({ index: null as number | null, startX: 0, startY: 0, moved: false })
   const imageDragOverIndexRef = useRef<number | null>(null)
   const imageDragPreviewRef = useRef<HTMLElement | null>(null)
-  const suppressImageClickRef = useRef(false)
+  const touchSuppressedRef = useRef(false)
+  const suppressImageClickUntilRef = useRef(0)
+  const suppressImageClick = () => {
+    suppressImageClickUntilRef.current = Date.now() + 450
+  }
+  const isImageClickSuppressed = () => Date.now() < suppressImageClickUntilRef.current
   const imageHintLockedRef = useRef(false)
   const imageHintReleaseRef = useRef<(() => void) | null>(null)
   const imageHintTimerRef = useRef<number | null>(null)
@@ -204,10 +211,10 @@ export default function ReferenceImageStrip({
     const overLimit = idx >= inputImageLimit
     const maskUnavailable = isMaskTarget && Boolean(maskDisabledReason)
     const imageHintText = maskUnavailable
-      ? `${maskDisabledReason}，可点击图片，在预览中移除遮罩`
+      ? t('referenceImageStrip.openTheImagePreviewToRemoveThe', { value: translateMessage(maskDisabledReason ?? '') })
       : overLimit
       ? inputLimitHint
-      : isMaskTarget ? '遮罩图必须为第 1 张图' : ''
+      : isMaskTarget ? t('referenceImageStrip.theMaskedImageMustComeFirst') : ''
     const displaySrc = isMaskTarget && maskPreviewUrl ? maskPreviewUrl : img.dataUrl
     const isImageDragging = imageDragIndex === idx
     const isLast = idx === inputImages.length - 1
@@ -258,10 +265,12 @@ export default function ReferenceImageStrip({
 
     const handleTouchStart = (e: React.TouchEvent) => {
       clearImageHintTimer()
+      touchSuppressedRef.current = false
+      suppressImageClickUntilRef.current = 0
       if (imageHintText) {
         imageHintTimerRef.current = window.setTimeout(() => {
           showImageHint(img.id)
-          suppressImageClickRef.current = true
+          touchSuppressedRef.current = true
         }, 450)
       }
       if (isMaskTarget) {
@@ -291,13 +300,14 @@ export default function ReferenceImageStrip({
 
       if (isMaskTarget) {
         e.preventDefault()
+        touchSuppressedRef.current = true
         showImageHintUntilRelease(img.id)
         return
       }
 
       touchDrag.moved = true
       setImageHintId(null)
-      suppressImageClickRef.current = true
+      touchSuppressedRef.current = true
       e.preventDefault()
       setImageDragIndex(touchDrag.index)
       setTouchDragPreview({ src: displaySrc, x: touch.clientX, y: touch.clientY })
@@ -308,18 +318,23 @@ export default function ReferenceImageStrip({
     const handleTouchEnd = (e: React.TouchEvent) => {
       const touchDrag = imageTouchDragRef.current
       clearImageHintTimer()
-      if (suppressImageClickRef.current) e.preventDefault()
+      if (touchSuppressedRef.current) {
+        touchSuppressedRef.current = false
+        if (e.cancelable) e.preventDefault()
+        suppressImageClick()
+      }
       if (touchDrag.index !== null && imageDragOverIndexRef.current !== null) {
-        e.preventDefault()
+        if (e.cancelable) e.preventDefault()
+        suppressImageClick()
         moveInputImage(touchDrag.index, imageDragOverIndexRef.current)
       }
       resetImageDrag()
       hideLockedImageHint()
-      window.setTimeout(() => { suppressImageClickRef.current = false }, 0)
     }
 
     const handleTouchCancel = () => {
-      suppressImageClickRef.current = false
+      touchSuppressedRef.current = false
+      suppressImageClickUntilRef.current = 0
       hideLockedImageHint()
       resetImageDrag()
     }
@@ -337,12 +352,18 @@ export default function ReferenceImageStrip({
         onDragOver={handleDragOver}
         onDrop={handleDrop}
         onDragEnd={resetImageDrag}
+        onPointerDown={() => {
+          touchSuppressedRef.current = false
+          suppressImageClickUntilRef.current = 0
+        }}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
         onTouchCancel={handleTouchCancel}
         onContextMenu={(e) => {
           e.preventDefault()
+          touchSuppressedRef.current = true
+          suppressImageClick()
           if (isMobile && imageHintText) return
           onInsertMention(idx)
         }}
@@ -364,8 +385,11 @@ export default function ReferenceImageStrip({
               : 'border border-line'
           }`}
           onClick={() => {
-            if (suppressImageClickRef.current) return
-            setLightboxImageId(img.id, inputImages.map((i) => i.id), prompt, Object.fromEntries(inputImages.map((i) => [i.id, i.markupImageId])), { type: 'input' }, idx)
+            if (isImageClickSuppressed()) {
+              suppressImageClickUntilRef.current = 0
+              return
+            }
+            setLightboxImageId(img.id, inputImages.map((i) => i.id), prompt, Object.fromEntries(inputImages.map((i) => [i.id, i.markupImageId])), { type: 'input' })
           }}
         >
           {displaySrc && (
@@ -380,7 +404,7 @@ export default function ReferenceImageStrip({
           {img.markupImageId && <MarkupOverlay key={img.markupImageId} imageId={img.markupImageId} />}
           {isMaskTarget && (
             <span className="img-tag-badge">
-              MASK
+              {t('common.maskBadge')}
             </span>
           )}
           {commentCount > 0 && <CommentBadge count={commentCount} className={isMaskTarget ? 'left-1 top-[18px]' : 'left-1 top-1'} />}
@@ -391,10 +415,13 @@ export default function ReferenceImageStrip({
             className="absolute inset-0 w-full h-full bg-scrim opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center cursor-pointer z-20 focus:outline-none border-none"
             onClick={(e) => {
               e.stopPropagation()
-              if (suppressImageClickRef.current) return
-              setLightboxImageId(img.id, inputImages.map((i) => i.id), prompt, Object.fromEntries(inputImages.map((i) => [i.id, i.markupImageId])), { type: 'input' }, idx)
+              if (isImageClickSuppressed()) {
+                suppressImageClickUntilRef.current = 0
+                return
+              }
+              setLightboxImageId(img.id, inputImages.map((i) => i.id), prompt, Object.fromEntries(inputImages.map((i) => [i.id, i.markupImageId])), { type: 'input' })
             }}
-            aria-label="查看参考图"
+            aria-label={t('referenceImageStrip.viewReferenceImage')}
           >
             <EyeIcon className="w-5 h-5 text-white" />
           </button>
@@ -415,20 +442,21 @@ export default function ReferenceImageStrip({
   }
   const clearAllButton = (
     <TooltipButton
-      tooltip={maskTargetImage ? '清空遮罩主图、参考图和遮罩' : '清空全部参考图'}
+      tooltip={maskTargetImage ? t('referenceImageStrip.clearTheMaskedImageReferenceImagesAnd') : t('referenceImageStrip.clearAllReferenceImages')}
       onClick={() =>
         setConfirmDialog({
-          title: maskTargetImage ? '清空全部输入图' : '清空参考图',
+          title: maskTargetImage ? t('referenceImageStrip.clearAllInputImages') : t('referenceImageStrip.clearReferenceImages'),
           message: maskTargetImage
-            ? `确定要清空遮罩主图、${referenceImages.length} 张参考图和当前遮罩吗？`
-            : `确定要清空全部 ${inputImages.length} 张参考图吗？`,
+            ? t('referenceImageStrip.clearTheMaskedImageReferenceImageS', { count: referenceImages.length })
+            : t('referenceImageStrip.clearAllReferenceImages2', { inputImagesCount: inputImages.length }),
+          tone: 'danger',
           action: () => clearInputImages(),
         })
       }
       className="w-[52px] h-[52px] rounded-xl border border-dashed border-gray-300 dark:border-white/[0.08] flex flex-col items-center justify-center gap-0.5 text-fg-faint hover:text-tone-red hover:border-red-300 hover:bg-danger-hover transition-all cursor-pointer flex-shrink-0"
     >
       <TrashIcon className="w-4 h-4" />
-      <span className="text-[8px] leading-none">{maskTargetImage ? '清空全部' : '清空'}</span>
+      <span className="text-[8px] leading-none">{maskTargetImage ? t('referenceImageStrip.clearAll') : t('referenceImageStrip.clear')}</span>
     </TooltipButton>
   )
 
@@ -440,7 +468,7 @@ export default function ReferenceImageStrip({
         className="max-h-[min(140px,25dvh)] sm:max-h-[min(204px,30dvh)] overflow-y-auto overflow-x-hidden overscroll-y-contain custom-scrollbar [scrollbar-gutter:stable]"
         onScroll={hideImageHint}
         role="region"
-        aria-label="参考图"
+        aria-label={t('common.referenceImages')}
         tabIndex={0}
       >
         <div className="grid grid-cols-[repeat(auto-fill,52px)] justify-between gap-x-2 gap-y-3 p-2.5">
@@ -470,7 +498,7 @@ export default function ReferenceImageStrip({
       </div>
       {mobileCollapsed && (
         <div className="text-xs text-fg-faint mb-2 ml-1">
-          {maskDraft ? `1 张遮罩主图 · ${referenceImages.length} 张参考图` : `${inputImages.length} 张参考图`}
+          {maskDraft ? t('referenceImageStrip.maskedImageReferences', { referenceImagesCount: referenceImages.length }) : t('referenceImageStrip.referenceImages', { inputImagesCount: inputImages.length })}
         </div>
       )}
     </>

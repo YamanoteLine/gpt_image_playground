@@ -10,7 +10,7 @@ export type ImageModelRule = ImageCapabilityRule & {
 const FIELD_TYPES = {
   mode: 'string', mask: 'boolean', input_image_count: 'number', n: 'number',
   output_format: 'string', size: 'string', resolution: 'string', aspect_ratio: 'string',
-  quality: 'string', moderation: 'string', complexity: 'string', background: 'string',
+  quality: 'string', moderation: 'string', safety_tolerance: 'string', complexity: 'string', background: 'string',
   output_compression: 'number', frame_count: 'number', frame_duration_ms: 'number',
   transparent_output: 'boolean', google_search: 'boolean', image_search: 'boolean', watermark: 'boolean', thinking_level: 'string',
 } satisfies Record<ImageCapabilityParameter | 'mode', string>
@@ -130,9 +130,17 @@ export function evaluateImageCapabilities(rules: readonly ImageModelRule[], data
       const hi = valid[valid.length - 1]
       return valid.length === hi - lo + 1 ? { min: lo, max: hi } : { min: lo, max: hi, allowedValues: valid }
     }
-    while (excluded.has(min)) min++
-    while (excluded.has(max)) max--
-    return min > max ? { allowedValues: [] } : { min, max }
+    while (min <= max && excluded.has(min)) min++
+    while (min <= max && excluded.has(max)) max--
+    if (min > max) return { allowedValues: [] }
+    if (excluded.size && max - min <= 20) {
+      const valid: number[] = []
+      for (let value = min; value <= max; value++) {
+        if (!excluded.has(value)) valid.push(value)
+      }
+      if (valid.length < max - min + 1) return { min, max, allowedValues: valid }
+    }
+    return { min, max }
   }
 
   return {

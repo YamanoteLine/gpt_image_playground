@@ -75,10 +75,6 @@ export default {
       boxShadow: {
         float: 'var(--shadow-float)',
       },
-      fontFamily: {
-        sans: ['var(--font-ui-sans)'],
-        mono: ['var(--font-mono)'],
-      },
     },
   },
   plugins: [],

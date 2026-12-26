@@ -62,7 +62,7 @@ export type SketchElement = SketchPathElement | SketchShapeElement | SketchTextE
 
 export const SKETCH_SHAPES: SketchShapeKind[] = ['line', 'arrow', 'rect', 'ellipse', 'triangle', 'diamond', 'star', 'heart']
 export const SKETCH_HANDLES: SketchHandle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
-export const SKETCH_FONT_FAMILY = 'system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif'
+export const SKETCH_FONT_FAMILY = 'system-ui, sans-serif'
 export const SKETCH_LINE_HEIGHT = 1.25
 export const SKETCH_MIN_STROKE = 2
 export const SKETCH_MAX_STROKE = 160

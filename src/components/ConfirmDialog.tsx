@@ -4,10 +4,11 @@ import { createPortal } from 'react-dom'
 import { useDialogLayer } from '../hooks/useDialogLayer'
 import { Checkbox } from './Checkbox'
 import { CopyIcon, ExclamationIcon, InfoCircleIcon } from './icons'
+import { t, translateMessage, useLanguage } from '../lib/i18n'
 
-/** 「」中的内容连同括号加粗，**…** 中的内容去掉星号加粗，反引号中的内容显示为代码；启动提示的补充说明也用它 */
+/** 「」和“”中的内容连同括号/引号加粗，**…** 中的内容去掉星号加粗，反引号中的内容显示为代码；启动提示的补充说明也用它 */
 export function renderMessage(message: string) {
-  return message.split(/(`[^`]+`|「[^」]+」|\*\*[^*]+\*\*)/g).map((part, index) => {
+  return message.split(/(`[^`]+`|「[^」]+」|“[^”]+”|\*\*[^*]+\*\*)/g).map((part, index) => {
     if (part.startsWith('`') && part.endsWith('`')) {
       return (
         <code key={index} className="inline-code text-[0.85em]">
@@ -16,7 +17,7 @@ export function renderMessage(message: string) {
       )
     }
 
-    if (part.startsWith('「') && part.endsWith('」')) {
+    if ((part.startsWith('「') && part.endsWith('」')) || (part.startsWith('“') && part.endsWith('”'))) {
       return (
         <strong key={index} className="font-semibold text-fg-body">
           {part}
@@ -44,12 +45,24 @@ function getActionButtonClass(tone: 'primary' | 'secondary' | 'danger' | 'warnin
 }
 
 export default function ConfirmDialog() {
+  useLanguage()
   const confirmDialog = useStore((s) => s.confirmDialog)
   const setConfirmDialog = useStore((s) => s.setConfirmDialog)
   const [canConfirm, setCanConfirm] = useState(true)
   const [checkboxChecked, setCheckboxChecked] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const confirmButtonRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    if (!confirmDialog?.confirmOnDelete) return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Delete' || event.repeat) return
+      event.preventDefault()
+      confirmButtonRef.current?.click()
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [confirmDialog])
 
   useEffect(() => {
     const delay = confirmDialog?.minConfirmDelayMs ?? 0
@@ -67,21 +80,6 @@ export default function ConfirmDialog() {
     setCheckboxChecked(confirmDialog?.checkbox?.defaultChecked ?? false)
   }, [confirmDialog])
 
-  useEffect(() => {
-    if (!confirmDialog) return
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Delete' || event.repeat || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-      if (!confirmDialog.confirmOnDeleteKey) return
-      event.preventDefault()
-      event.stopPropagation()
-      confirmButtonRef.current?.click()
-    }
-
-    document.addEventListener('keydown', handleKeyDown, true)
-    return () => document.removeEventListener('keydown', handleKeyDown, true)
-  }, [confirmDialog])
-
   const handleClose = () => {
     if (!canConfirm || isSubmitting) return
     setConfirmDialog(null)
@@ -94,11 +92,9 @@ export default function ConfirmDialog() {
 
   const layer = useDialogLayer(handleClose, 'confirm-dialogs', Boolean(confirmDialog))
   if (!confirmDialog) return null
-  const isDestructive = confirmDialog.title.includes('删除') || confirmDialog.title.includes('清空')
-  const confirmTone = confirmDialog.tone ?? (isDestructive ? 'danger' : undefined)
-  const confirmClassName = getActionButtonClass(confirmTone === 'danger' || confirmTone === 'warning' ? confirmTone : 'primary')
-  const confirmText = confirmDialog.confirmText ?? (isDestructive ? '确认删除' : '确认')
-  const cancelText = confirmDialog.cancelText ?? '取消'
+  const confirmClassName = getActionButtonClass(confirmDialog.tone)
+  const confirmText = confirmDialog.confirmText ?? (confirmDialog.tone === 'danger' ? t('confirmDialog.confirmDeletion') : t('common.confirm'))
+  const cancelText = confirmDialog.cancelText ?? t('common.cancel')
   const customButtons = confirmDialog.buttons?.filter((button) => button.label.trim()) ?? []
 
   return createPortal(
@@ -109,7 +105,7 @@ export default function ConfirmDialog() {
     >
       <div className="modal-backdrop" />
       <div
-        role="dialog" aria-modal="true" aria-label={confirmDialog.title}
+        role="dialog" aria-modal="true" aria-label={translateMessage(confirmDialog.title)}
         className={`modal-panel relative ${confirmDialog.content ? 'max-w-md' : 'max-w-sm'} w-full max-h-full flex flex-col p-6 z-10 animate-confirm-in`}
         onClick={(e) => e.stopPropagation()}
       >
@@ -123,11 +119,11 @@ export default function ConfirmDialog() {
           {confirmDialog.icon === 'error' && (
             <ExclamationIcon className="h-5 w-5 shrink-0 text-red-500" />
           )}
-          {confirmDialog.title}
+          {translateMessage(confirmDialog.title)}
         </h3>
         {/* 空行分段；text-pretty 避免末行只剩一两个字 */}
         <div data-selectable-text className={`space-y-2 text-sm text-fg-muted ${confirmDialog.content ? 'mb-3' : confirmDialog.checkbox ? 'mb-4' : 'mb-6'} leading-relaxed whitespace-pre-line text-pretty ${confirmDialog.messageAlign === 'center' ? 'text-center' : ''}`}>
-          {confirmDialog.message.split(/\n{2,}/).map((para, idx) => <p key={idx}>{renderMessage(para)}</p>)}
+          {translateMessage(confirmDialog.message).split(/\n{2,}/).map((para, idx) => <p key={idx}>{renderMessage(para)}</p>)}
         </div>
         {confirmDialog.content && (
           // 内容过长时只滚动这一区域，标题和按钮始终可见
@@ -139,14 +135,14 @@ export default function ConfirmDialog() {
           <Checkbox
             checked={checkboxChecked}
             onChange={setCheckboxChecked}
-            label={confirmDialog.checkbox.label}
+            label={translateMessage(confirmDialog.checkbox.label)}
             tone={confirmDialog.checkbox.tone}
             disabled={confirmDialog.checkbox.disabled}
             className="mb-6"
           />
         )}
         {customButtons.length > 0 ? (
-          <div className="flex gap-2">
+          <div className={customButtons.length > 2 ? 'flex flex-wrap gap-2' : 'flex gap-2'}>
             {customButtons.map((button) => (
               <button
                 key={button.label}
@@ -156,9 +152,9 @@ export default function ConfirmDialog() {
                   setConfirmDialog(null)
                 }}
                 disabled={!canConfirm}
-                className={`flex-1 py-2 rounded-xl text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-60 ${getActionButtonClass(button.tone)}`}
+                className={`flex-1 min-w-[5.5rem] px-3 py-2 rounded-xl text-sm font-medium leading-snug transition disabled:cursor-not-allowed disabled:opacity-60 ${getActionButtonClass(button.tone)}`}
               >
-                {button.label}
+                {translateMessage(button.label)}
               </button>
             ))}
           </div>
@@ -168,9 +164,9 @@ export default function ConfirmDialog() {
               <button
                 onClick={handleCancel}
                 disabled={isSubmitting}
-                className="btn-secondary flex-1 py-2 rounded-xl text-sm disabled:cursor-not-allowed disabled:opacity-60"
+                className="btn-secondary flex-1 px-3 py-2 rounded-xl text-sm leading-snug disabled:cursor-not-allowed disabled:opacity-60"
               >
-                {cancelText}
+                {translateMessage(cancelText)}
               </button>
             )}
             <button
@@ -193,9 +189,9 @@ export default function ConfirmDialog() {
                 })()
               }}
               disabled={!canConfirm || isSubmitting}
-              className={`flex-1 py-2 rounded-xl text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-60 ${confirmClassName}`}
+              className={`flex-1 px-3 py-2 rounded-xl text-sm font-medium leading-snug transition disabled:cursor-not-allowed disabled:opacity-60 ${confirmClassName}`}
             >
-              {isSubmitting && confirmDialog.busyText ? confirmDialog.busyText : confirmText}
+              {translateMessage(isSubmitting && confirmDialog.busyText ? confirmDialog.busyText : confirmText)}
             </button>
           </div>
         )}

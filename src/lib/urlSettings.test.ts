@@ -37,8 +37,6 @@ describe('URL settings params', () => {
       ...DEFAULT_SETTINGS,
       colorMode: 'dark',
       enterSubmit: true,
-      uiFont: 'system',
-      monoFont: 'system',
       showBatchPrompt: true,
       taskCompletionNotification: true,
     })

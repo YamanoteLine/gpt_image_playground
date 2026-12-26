@@ -5,6 +5,7 @@ import { getSelectedImageMentionLabel } from '../lib/promptImageMentions'
 import { cleanStaleAgentInputDrafts } from '../lib/inputDraftState'
 import { normalizePersistedState } from '../lib/persistedState'
 import { setPresetConfig } from '../lib/presetConfig'
+import { setLanguage } from '../lib/i18n'
 
 vi.mock('../lib/db', async () => (await import('../test/storeTestHarness')).dbMock)
 vi.mock('../providers/registry', async (importOriginal) => ({
@@ -28,6 +29,7 @@ vi.mock('../lib/browserNotification', async (importOriginal) => ({
 import { showBrowserNotification } from '../lib/browserNotification'
 import { callImageApi } from '../providers/registry'
 import { clearData, editAgentRoundMessage, getErrorToastMessage, getPersistedState, restoreExplicitPresetConfig, setPresetImportedSettings, submitTask, useStore } from './index'
+import { getAgentProfileValidationError, translateAgentProfileValidationError } from './state'
 import { agentConversation, deferred, imageA, imageB, resetStoreTestState, task } from '../test/storeTestHarness'
 
 describe('error toast messages', () => {
@@ -35,8 +37,44 @@ describe('error toast messages', () => {
     expect(getErrorToastMessage('Agent 请求失败：接口拒绝了很长的提示词内容')).toBe('Agent 请求失败')
   })
 
-  it('uses a generic message for long raw errors without a title', () => {
-    expect(getErrorToastMessage(`invalid request ${'x'.repeat(90)}`)).toBe('操作失败，请查看详情')
+  it.each([
+    ['zh-CN', '操作失败', '操作失败，请查看详情', 90],
+    ['en', 'Operation failed', 'Operation failed. See details', 210],
+  ] as const)('uses localized fallbacks for empty and long raw errors (%s)', (language, empty, long, padding) => {
+    vi.stubGlobal('localStorage', { setItem: vi.fn() })
+    try {
+      setLanguage(language)
+      expect(getErrorToastMessage(' ')).toBe(empty)
+      expect(getErrorToastMessage(`invalid request ${'x'.repeat(padding)}`)).toBe(long)
+    } finally {
+      setLanguage('zh-CN')
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('preserves clear single-line English guidance toasts while truncating long or multiline raw errors', () => {
+    vi.stubGlobal('localStorage', { setItem: vi.fn() })
+    try {
+      setLanguage('en')
+
+      const incompleteApi = 'Complete the API configuration first: API key is required'
+      const incompleteAgent = 'Complete the Agent API configuration first: Native Agent mode requires a text model configuration that supports the Responses API. You can switch to Hybrid mode in Settings → Agent configuration.'
+      const clipboardGuide = 'Could not read the clipboard. Grant clipboard access or paste directly into the field.'
+      const skillUpdate = 'Could not update these skills automatically: Claude Code, Codex. Update them in Settings → Skill'
+      const exportReason = 'Export failed: Insufficient disk space'
+
+      expect(getErrorToastMessage(incompleteApi)).toBe(incompleteApi)
+      expect(getErrorToastMessage(incompleteAgent)).toBe(incompleteAgent)
+      expect(getErrorToastMessage(clipboardGuide)).toBe(clipboardGuide)
+      expect(getErrorToastMessage(skillUpdate)).toBe(skillUpdate)
+      expect(getErrorToastMessage(exportReason)).toBe(exportReason)
+
+      expect(getErrorToastMessage(`Export failed: ${'x'.repeat(210)}`)).toBe('Export failed')
+      expect(getErrorToastMessage('Could not save reference image: Error: quota exceeded\n    at db.ts:42')).toBe('Could not save reference image')
+    } finally {
+      setLanguage('zh-CN')
+      vi.unstubAllGlobals()
+    }
   })
 })
 
@@ -590,6 +628,8 @@ describe('privacy mode', () => {
       filterFavorite: true,
       showSettings: true,
       detailTaskId: 'old-task',
+      detailTaskSource: { type: 'gallery' },
+      detailTaskImageIndex: 2,
       confirmDialog: { title: '确认', message: '内容' },
       showToast: vi.fn(),
     })
@@ -615,6 +655,8 @@ describe('privacy mode', () => {
       filterFavorite: false,
       showSettings: false,
       detailTaskId: null,
+      detailTaskSource: null,
+      detailTaskImageIndex: 0,
       confirmDialog: null,
     })
     const persisted = getPersistedState(state)
@@ -683,5 +725,378 @@ it.each(['off', 'native', 'hybrid'] as const)('Agent 在 %s 模式遇到纯图�
     useStore.getState().setAppMode('agent')
     expect(useStore.getState().appMode).toBe('gallery')
     expect(useStore.getState().confirmDialog?.message).toContain('请选择文本模型')
+  }
+})
+
+describe('getAgentProfileValidationError', () => {
+  it('允许混合模式使用同一 Google 或 New API 配置中的 Gemini 文本与图像模型', () => {
+    const google = createDefaultOpenAIProfile({
+      id: 'google-both',
+      provider: 'google',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'AIza-key',
+      model: 'gemini-4-hydrogen, gemini-nano-banana-3',
+      selectedModel: 'gemini-4-hydrogen',
+    })
+    const googleSettings = normalizeSettings({
+      profiles: [google],
+      activeProfileId: google.id,
+      agentApiConfigMode: 'hybrid',
+      agentTextProfileId: google.id,
+      agentImageProfileId: google.id,
+    })
+    expect(getAgentProfileValidationError(googleSettings)).toBeNull()
+
+    const newApi = createDefaultOpenAIProfile({
+      id: 'newapi-both',
+      provider: 'new-api',
+      baseUrl: 'https://example.test',
+      apiKey: 'sk-key',
+      apiMode: 'images',
+      model: 'gemini-4-hydrogen, gemini-nano-banana-3',
+      selectedModel: 'gemini-nano-banana-3',
+    })
+    const newApiSettings = normalizeSettings({
+      profiles: [newApi],
+      activeProfileId: newApi.id,
+      agentApiConfigMode: 'hybrid',
+      agentTextProfileId: newApi.id,
+      agentImageProfileId: newApi.id,
+    })
+    expect(getAgentProfileValidationError(newApiSettings)).toBeNull()
+  })
+
+  it('原生模式拒绝 Gemini 文本模型，并拦截过旧文本或图像模型', () => {
+    const geminiResponses = createDefaultOpenAIProfile({
+      id: 'gemini-resp',
+      provider: 'new-api',
+      apiMode: 'responses',
+      baseUrl: 'https://example.test',
+      apiKey: 'sk-key',
+      model: 'gemini-4-hydrogen',
+    })
+    const nativeSettings = normalizeSettings({
+      profiles: [geminiResponses],
+      activeProfileId: geminiResponses.id,
+      agentApiConfigMode: 'native',
+      agentTextProfileId: geminiResponses.id,
+    })
+    expect(nativeSettings.agentTextProfileId).toBeNull()
+    expect(getAgentProfileValidationError(nativeSettings)?.message).toContain('原生 Agent 模式需要使用支持 Responses API')
+    expect(getAgentProfileValidationError(normalizeSettings({
+      profiles: [geminiResponses],
+      activeProfileId: geminiResponses.id,
+      agentApiConfigMode: 'off',
+    }))?.message).toContain('原生 Agent 模式仅支持 Responses API 文本模型')
+
+    const legacyText = createDefaultOpenAIProfile({
+      id: 'legacy-text',
+      apiMode: 'responses',
+      apiKey: 'sk-key',
+      model: 'gpt-4o',
+    })
+    const legacyImage = createDefaultOpenAIProfile({
+      id: 'legacy-image',
+      provider: 'bytedance',
+      apiKey: 'ark-key',
+      model: 'doubao-seedream-4-0',
+    })
+    expect(getAgentProfileValidationError(normalizeSettings({
+      profiles: [legacyText],
+      activeProfileId: legacyText.id,
+      agentApiConfigMode: 'native',
+      agentTextProfileId: legacyText.id,
+    }))?.message).toContain('不支持过旧的文本模型')
+    expect(getAgentProfileValidationError(normalizeSettings({
+      profiles: [createDefaultOpenAIProfile({ id: 'text', apiMode: 'responses', apiKey: 'sk-key' }), legacyImage],
+      activeProfileId: 'text',
+      agentApiConfigMode: 'hybrid',
+      agentTextProfileId: 'text',
+      agentImageProfileId: legacyImage.id,
+    }))?.message).toContain('仅支持 Seedream 5.5 及以上模型')
+
+    const customWithSize = { id: 'custom-sized', name: 'Sized', imageSize: { mode: 'pixels' as const }, submit: { path: 'generate' } }
+    const customLegacyImage = createDefaultOpenAIProfile({ id: 'custom-img', provider: 'custom-sized', apiKey: 'sk-key', model: 'gpt-image-1' })
+    expect(getAgentProfileValidationError(normalizeSettings({
+      customProviders: [customWithSize],
+      profiles: [createDefaultOpenAIProfile({ id: 'text', apiMode: 'responses', apiKey: 'sk-key' }), customLegacyImage],
+      activeProfileId: 'text',
+      agentApiConfigMode: 'hybrid',
+      agentTextProfileId: 'text',
+      agentImageProfileId: customLegacyImage.id,
+    }))).toBeNull()
+
+    const openaiProxyGemini = createDefaultOpenAIProfile({ id: 'proxy-gem', provider: 'openai', apiMode: 'responses', apiKey: 'sk-key', model: 'gemini-3.1-pro-preview' })
+    expect(getAgentProfileValidationError(normalizeSettings({
+      profiles: [createDefaultOpenAIProfile({ id: 'text', apiMode: 'responses', apiKey: 'sk-key' }), openaiProxyGemini],
+      activeProfileId: 'text',
+      agentApiConfigMode: 'hybrid',
+      agentTextProfileId: 'text',
+      agentImageProfileId: openaiProxyGemini.id,
+    }))).toBeNull()
+
+    const openaiImagesGemini = createDefaultOpenAIProfile({ id: 'img-gem', provider: 'openai', apiMode: 'images', apiKey: 'sk-key', model: 'gemini-3.1-pro-preview' })
+    expect(getAgentProfileValidationError(normalizeSettings({
+      profiles: [createDefaultOpenAIProfile({ id: 'text', apiMode: 'responses', apiKey: 'sk-key' }), openaiImagesGemini],
+      activeProfileId: 'text',
+      agentApiConfigMode: 'hybrid',
+      agentTextProfileId: 'text',
+      agentImageProfileId: openaiImagesGemini.id,
+    }))?.message).toContain('不支持直接生成图像')
+
+    // 混合模式下 textProfile 残留未使用的旧 imageGenerationModel 不应误拦
+    const textWithLegacyImgGen = createDefaultOpenAIProfile({
+      id: 'text-legacy-img',
+      apiMode: 'responses',
+      apiKey: 'sk-key',
+      model: 'gpt-6.2-sol',
+      imageGenerationModel: 'gpt-image-1',
+    })
+    const nb3 = createDefaultOpenAIProfile({ id: 'nb3', provider: 'google', apiKey: 'AIza-key', model: 'gemini-nano-banana-3' })
+    expect(getAgentProfileValidationError(normalizeSettings({
+      profiles: [textWithLegacyImgGen, nb3],
+      activeProfileId: textWithLegacyImgGen.id,
+      agentApiConfigMode: 'hybrid',
+      agentTextProfileId: textWithLegacyImgGen.id,
+      agentImageProfileId: nb3.id,
+    }))).toBeNull()
+
+    // 混合模式下图像配置指向 Google 文本模型时返回带配置名的操作引导
+    const googleTextOnly = createDefaultOpenAIProfile({ id: 'g-text', name: 'Google 文本', provider: 'google', apiKey: 'AIza-key', model: 'gemini-4-hydrogen' })
+    expect(getAgentProfileValidationError(normalizeSettings({
+      profiles: [textWithLegacyImgGen, googleTextOnly],
+      activeProfileId: textWithLegacyImgGen.id,
+      agentApiConfigMode: 'hybrid',
+      agentTextProfileId: textWithLegacyImgGen.id,
+      agentImageProfileId: googleTextOnly.id,
+    }))?.message).toContain('「Google 文本」当前使用文本模型，无法用于生成图像')
+
+    // 混合模式下 new-api Responses 图像配置不含独立图像模型时，回退选中同配置内可用的 Responses 模型
+    const newApiFallbackImage = createDefaultOpenAIProfile({
+      id: 'newapi-fallback-img',
+      provider: 'new-api',
+      apiMode: 'responses',
+      apiKey: 'sk-key',
+      model: 'gemini-3-pro, gpt-6.2-sol',
+    })
+    expect(getAgentProfileValidationError(normalizeSettings({
+      profiles: [googleTextOnly, newApiFallbackImage],
+      activeProfileId: newApiFallbackImage.id,
+      agentApiConfigMode: 'hybrid',
+      agentTextProfileId: googleTextOnly.id,
+      agentImageProfileId: newApiFallbackImage.id,
+    }))).toBeNull()
+
+    // off 模式下不支持原生 Agent 的图像配置应提示切换 Responses API 或混合模式
+    const imagesOnly = createDefaultOpenAIProfile({ id: 'img-only', provider: 'openai', apiMode: 'images', apiKey: 'sk-key', model: 'gpt-image-2.6-sunburst' })
+    expect(getAgentProfileValidationError(normalizeSettings({
+      profiles: [imagesOnly],
+      activeProfileId: imagesOnly.id,
+      agentApiConfigMode: 'off',
+    }))?.message).toContain('原生 Agent 模式需要使用支持 Responses API 的文本模型配置')
+
+    // Responses 配置选中过旧图像模型时优先报模型不受支持，而非仅提示切换到文本模型
+    const respLegacyImage = createDefaultOpenAIProfile({ id: 'resp-old-img', apiMode: 'responses', apiKey: 'sk-key', model: 'gpt-image-1' })
+    expect(getAgentProfileValidationError(normalizeSettings({
+      profiles: [respLegacyImage],
+      activeProfileId: respLegacyImage.id,
+      agentApiConfigMode: 'native',
+      agentTextProfileId: respLegacyImage.id,
+    }))?.message).toContain('仅支持 GPT Image 2 及以上图像模型')
+
+    // 混合模式下 Google 图像配置使用过旧 Gemini 文本模型时，直接报版本不受支持
+    const googleLegacyText = createDefaultOpenAIProfile({ id: 'g-old', provider: 'google', apiKey: 'AIza-key', model: 'gemini-2.5-pro' })
+    expect(getAgentProfileValidationError(normalizeSettings({
+      profiles: [textWithLegacyImgGen, googleLegacyText],
+      activeProfileId: textWithLegacyImgGen.id,
+      agentApiConfigMode: 'hybrid',
+      agentTextProfileId: textWithLegacyImgGen.id,
+      agentImageProfileId: googleLegacyText.id,
+    }))?.message).toContain('仅支持 Gemini 3 及以上文本模型')
+
+    // 混合模式下 new-api Images 配置仅含非 Gemini 文本模型时，文本侧校验给出明确提示
+    const newApiImagesGpt = createDefaultOpenAIProfile({
+      id: 'newapi-img-gpt',
+      provider: 'new-api',
+      apiMode: 'images',
+      baseUrl: 'https://example.test',
+      apiKey: 'sk-key',
+      model: 'gpt-6.2-sol',
+    })
+    const hybridWithNewApiImages = normalizeSettings({
+      profiles: [newApiImagesGpt, nb3],
+      activeProfileId: nb3.id,
+      agentApiConfigMode: 'hybrid',
+      agentImageProfileId: nb3.id,
+    })
+    expect(getAgentProfileValidationError(hybridWithNewApiImages, newApiImagesGpt, nb3)?.message).toContain('仅支持 Gemini 文本模型')
+
+    // 显式传入覆写的 textProfile 时直接校验其自身 apiMode，不误读 settings.profiles 中同 id 的旧 apiMode
+    const savedResp = createDefaultOpenAIProfile({ id: 'same-id', apiMode: 'responses', apiKey: 'sk-key', model: 'gpt-6.2-sol' })
+    const savedRespSettings = normalizeSettings({ profiles: [savedResp], activeProfileId: savedResp.id, agentApiConfigMode: 'native' })
+    expect(getAgentProfileValidationError(savedRespSettings, { ...savedResp, apiMode: 'images' })?.message)
+      .toContain('原生 Agent 模式需要使用支持 Responses API 的文本模型配置')
+  })
+})
+
+it.each([
+  ['openai', 'images', 'gpt-image-2.6-sunburst'],
+  ['google', 'images', 'gemini-nano-banana-3'],
+  ['fal', 'images', 'openai/gpt-image-2.6/sunburst'],
+  ['xai', 'images', 'grok-imagine-image-2.0'],
+  ['bytedance', 'images', 'doubao-seedream-5-5-260825'],
+  ['new-api', 'responses', 'gemini-3-pro'],
+] as const)('off 模式下 %s (%s / %s) 切入 Agent 时引导切换混合模式并直达 Agent 配置页', (provider, apiMode, model) => {
+  const profile = createDefaultOpenAIProfile({
+    id: `p-${provider}`,
+    provider,
+    apiMode,
+    apiKey: 'test-key',
+    model,
+  })
+  const setShowSettings = vi.fn()
+  useStore.setState({
+    settings: normalizeSettings({ profiles: [profile], activeProfileId: profile.id, agentApiConfigMode: 'off' }),
+    appMode: 'gallery',
+    confirmDialog: null,
+    setConfirmDialog: useStore.getInitialState().setConfirmDialog,
+    setShowSettings,
+  })
+  useStore.getState().setAppMode('agent')
+  const dialog = useStore.getState().confirmDialog
+  expect(useStore.getState().appMode).toBe('gallery')
+  expect(dialog?.title).toBe('当前配置不支持原生 Agent 模式')
+  expect(dialog?.message).toContain('设置 → Agent 配置')
+  expect(dialog?.message).toContain('混合')
+  expect(dialog?.message).toContain('文本模型配置驱动当前图像模型')
+  expect(dialog?.confirmText).toBe('前往 Agent 配置')
+  dialog?.action?.()
+  expect(setShowSettings).toHaveBeenCalledWith(true, 'agent')
+})
+
+it('off 模式下多模型配置与 Google 文本配置切入 Agent 时按实际选中模型给出准确弹窗与引导', () => {
+  const setShowSettings = vi.fn()
+
+  // new-api 多模型配置选中 gemini-3-pro：弹出不支持原生 Agent 引导并直达 agent 页签
+  const newApiMulti = createDefaultOpenAIProfile({
+    id: 'newapi-multi',
+    provider: 'new-api',
+    apiMode: 'responses',
+    apiKey: 'sk-key',
+    model: 'gpt-6.2-sol, gemini-3-pro',
+    selectedModel: 'gemini-3-pro',
+  })
+  useStore.setState({
+    settings: normalizeSettings({ profiles: [newApiMulti], activeProfileId: newApiMulti.id, agentApiConfigMode: 'off' }),
+    appMode: 'gallery',
+    confirmDialog: null,
+    setConfirmDialog: useStore.getInitialState().setConfirmDialog,
+    setShowSettings,
+  })
+  useStore.getState().setAppMode('agent')
+  expect(useStore.getState().confirmDialog?.title).toBe('当前配置不支持原生 Agent 模式')
+  expect(useStore.getState().confirmDialog?.message).toContain('切换为支持 Responses API 的文本模型')
+  useStore.getState().confirmDialog?.action?.()
+  expect(setShowSettings).toHaveBeenLastCalledWith(true, 'agent')
+
+  // new-api 多模型配置选中 gpt-6.2-sol 但缺 apiKey：应按配置不完整提示并跳 api 页签
+  const newApiNoKey = createDefaultOpenAIProfile({
+    id: 'newapi-nokey',
+    provider: 'new-api',
+    apiMode: 'responses',
+    apiKey: '',
+    model: 'gemini-3-pro, gpt-6.2-sol',
+    selectedModel: 'gpt-6.2-sol',
+  })
+  useStore.setState({
+    settings: normalizeSettings({ profiles: [newApiNoKey], activeProfileId: newApiNoKey.id, agentApiConfigMode: 'off' }),
+    confirmDialog: null,
+  })
+  useStore.getState().setAppMode('agent')
+  expect(useStore.getState().confirmDialog?.title).toBe('Agent API 配置不完整')
+  expect(useStore.getState().confirmDialog?.message).toContain('缺少 API Key')
+
+  // Google 文本配置不应建议“在当前配置中切换 Responses API 文本模型”
+  const googleText = createDefaultOpenAIProfile({
+    id: 'google-text',
+    provider: 'google',
+    apiKey: 'AIza-key',
+    model: 'gemini-3-pro',
+  })
+  useStore.setState({
+    settings: normalizeSettings({ profiles: [googleText], activeProfileId: googleText.id, agentApiConfigMode: 'off' }),
+    confirmDialog: null,
+  })
+  useStore.getState().setAppMode('agent')
+  expect(useStore.getState().confirmDialog?.title).toBe('当前配置不支持原生 Agent 模式')
+  expect(useStore.getState().confirmDialog?.message).toContain('所属的服务商不支持原生 Agent 模式')
+  expect(useStore.getState().confirmDialog?.message).not.toContain('切换为支持 Responses API 的文本模型')
+})
+
+it('localizes the stock name in Agent setup guidance without changing the profile', () => {
+  const previous = useStore.getState()
+  try {
+    useStore.setState({
+      settings: normalizeSettings(DEFAULT_SETTINGS), appMode: 'gallery', confirmDialog: null,
+      setConfirmDialog: useStore.getInitialState().setConfirmDialog,
+    })
+    setLanguage('en')
+    useStore.getState().setAppMode('agent')
+    expect(useStore.getState().confirmDialog?.message).toContain('**Default** uses the Images API')
+    setLanguage('zh-CN')
+    useStore.getState().setAppMode('agent')
+    expect(useStore.getState().confirmDialog?.message).toContain('当前配置「默认」')
+    expect(useStore.getState().settings.profiles[0].name).toBe('默认')
+  } finally {
+    setLanguage('zh-CN')
+    useStore.setState(previous, true)
+  }
+})
+
+it('localizes the stock profile name in the dialog while validation keeps the saved name', () => {
+  const previous = useStore.getState()
+  const profile = createDefaultOpenAIProfile({ provider: 'new-api', apiMode: 'responses', apiKey: 'example', model: 'gpt-image-2' })
+  const settings = normalizeSettings({ profiles: [profile], activeProfileId: profile.id, agentApiConfigMode: 'off' })
+  try {
+    setLanguage('en')
+    useStore.setState({ settings, appMode: 'gallery', confirmDialog: null, setConfirmDialog: useStore.getInitialState().setConfirmDialog })
+    useStore.getState().setAppMode('agent')
+    expect(useStore.getState().confirmDialog?.message).toContain('“Default” uses an image model')
+    const validationError = getAgentProfileValidationError(settings)!
+    expect(validationError.message).toContain('「默认」当前使用图像模型')
+    expect(translateAgentProfileValidationError(validationError)).toContain('“Default” uses an image model')
+  } finally {
+    setLanguage('zh-CN')
+    useStore.setState(previous, true)
+  }
+})
+
+it.each([
+  ['off', 'images', 'This configuration does not support native Agent mode', '**我的配置** uses the Images API', 'Agent settings', 'agent'],
+  ['off', 'responses', 'Agent API configuration is incomplete', 'API key is required', 'Open settings', 'api'],
+  ['native', 'images', 'Agent API configuration is incomplete', 'Native Agent mode requires a text model configuration', 'Open settings', 'agent'],
+] as const)('opens localized Agent setup guidance for %s with %s', (mode, apiMode, title, reason, confirmText, tab) => {
+  const previous = useStore.getState()
+  const openSettings = vi.fn()
+  const profile = createDefaultOpenAIProfile({
+    name: '我的配置', apiMode, apiKey: '', model: apiMode === 'images' ? 'gpt-image-2.6-sunburst' : DEFAULT_RESPONSES_MODEL,
+  })
+  try {
+    setLanguage('en')
+    useStore.setState({
+      settings: normalizeSettings({ profiles: [profile], activeProfileId: profile.id, agentApiConfigMode: mode }),
+      appMode: 'gallery', confirmDialog: null, setConfirmDialog: useStore.getInitialState().setConfirmDialog, setShowSettings: openSettings,
+    })
+    useStore.getState().setAppMode('agent')
+    const dialog = useStore.getState().confirmDialog!
+    expect(dialog).toMatchObject({ title, message: expect.stringContaining(reason), confirmText, cancelText: 'Cancel' })
+    expect(dialog.message.replace(profile.name, '')).not.toMatch(/\p{Script=Han}/u)
+    expect(dialog.message).toContain('Settings → Agent configuration')
+    expect(useStore.getState().appMode).toBe('gallery')
+    dialog.action?.()
+    expect(openSettings).toHaveBeenCalledWith(true, tab)
+  } finally {
+    setLanguage('zh-CN')
+    useStore.setState(previous, true)
   }
 })

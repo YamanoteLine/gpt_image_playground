@@ -14,7 +14,7 @@
 html, body { height: 100%; overflow: hidden; background: transparent; }
 body {
   /* 按宽度缩放，卡片在手机上变窄时图标与文字同步缩小 */
-  font: clamp(10px, 3.2vw, 15px)/1.45 'HarmonyOS Sans SC', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+  font: clamp(10px, 3.2vw, 15px)/1.45 system-ui, sans-serif;
   color: var(--text);
   display: grid; place-items: center;
   -webkit-font-smoothing: antialiased;

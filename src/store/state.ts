@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { create } from 'zustand'
 import { createJSONStorage, persist } from 'zustand/middleware'
-import type { AgentConversation, AgentInputDraft, ApiProfile, AppSettings, BatchProgress, PresetConfig, AppMode, SyncConfig, TaskParams, InputImage, MaskDraft, LightboxContext, SketchBoardRequest, TaskRecord, FavoriteCollection } from '../types'
+import type { AgentConversation, AgentInputDraft, ApiProfile, AppSettings, BatchProgress, DetailTaskSource, PresetConfig, AppMode, SyncConfig, TaskParams, InputImage, MaskDraft, LightboxContext, SketchBoardRequest, TaskRecord, FavoriteCollection } from '../types'
 import { DEFAULT_PARAMS } from '../types'
 import { DEFAULT_SYNC_CONFIG, normalizeSyncConfig } from '../lib/syncConfig'
 import {
@@ -11,11 +11,12 @@ import {
   LEGACY_ACTIVE_PROFILE_SETTING_KEYS,
   normalizeSettings,
 } from './settingsSchema'
-import { isAgentTextApiProfile, validateApiProfile } from '../providers/profileConfig'
+import { getCustomProviderDefinition, resolveApiProfileModel, validateApiProfile } from '../providers/profileConfig'
 import { enforcePresetConfigPolicy, isPresetProviderDeletionPrevented } from '../lib/presetConfig'
 import { dismissAllTooltips } from '../lib/tooltipDismiss'
 import { remapImageMentionsForOrder } from '../lib/promptImageMentions'
-import { getInputImageProfile, getImageEditSupport, isAgentTextModel, supportsResponsesApi } from '../domain/image'
+import { getInputImageProfile, getImageEditSupport, isAgentTextModel, isGeminiTextModel, supportsResponsesApi, usesNativeGeminiTextApi } from '../domain/image'
+import { getAgentTextModelIssue, getImageProfileUnsupportedReason } from '../lib/modelSupportHelpers'
 import { isEmptyAgentConversation, selectAgentBranch } from '../lib/agentConversationState'
 import { agentDraftKey, getAgentDraftOwner, clearInputDraftState, restoreAgentInputDraftState, restoreGalleryInputDraftState, saveActiveAgentInputDrafts, saveGalleryInputDraft, syncActiveInputDraft, updateInputDraftImages } from '../lib/inputDraftState'
 import { deleteImage } from '../lib/db'
@@ -25,36 +26,45 @@ import { DEFAULT_FAVORITE_COLLECTION_ID, createDefaultFavoriteCollection, ensure
 import { type PersistedAppState, createPersistedState, migratePersistedState, normalizePersistedState } from '../lib/persistedState'
 import { getGeneratedImageCount } from '../lib/taskState'
 import { isTauri } from '../lib/platform'
+import { getApiProfileDisplayName } from '../lib/profileDisplay'
+import { isPlainRecord } from '../lib/isRecord'
+import { getLanguage, readSavedLanguageMode, setLanguageMode, t, translateMessage } from '../lib/i18n'
 import { useSettingsDataTransfer } from '../lib/dataProgress'
 import { tauriStorage } from '../lib/tauriStorage'
 import { createPrivacyModeState, isPrivacyHiddenConversation, restorePrivacyInputState, type PrivacyModeState } from '../lib/privacyMode'
 
+export const SUPPORT_PROMPT_IMAGE_THRESHOLD = 50
 const AGENT_CONVERSATION_TITLE_MAX_LENGTH = 28
 const ERROR_TOAST_MAX_LENGTH = 80
+const ERROR_TOAST_MAX_LENGTH_EN = 200
+const ZH_ERROR_TOAST_TITLE_RE = /(?:失败|错误|异常|报错|无法|不能|超时|中断|断开|请先|请输入|已达上限|不存在|已丢失)$/
+const EN_ERROR_TOAST_TITLE_RE = /(?:^Could not | failed$)/i
 
 export type ToastType = 'info' | 'success' | 'warning' | 'error'
 
 export function getErrorToastMessage(message: string): string {
   const text = message.trim()
-  if (!text) return '操作失败'
+  if (!text) return t('state.operationFailed')
 
-  const firstLine = text.split(/\r?\n/)[0]?.trim() ?? ''
+  const isEn = getLanguage() === 'en'
+  const maxLength = isEn ? ERROR_TOAST_MAX_LENGTH_EN : ERROR_TOAST_MAX_LENGTH
+  const lines = text.split(/\r?\n/)
+  const firstLine = lines[0]?.trim() ?? ''
   const separatorIndex = firstLine.search(/[：:]/)
   if (separatorIndex > 0) {
     const title = firstLine.slice(0, separatorIndex).trim()
-    if (isErrorToastTitle(title)) return title
+    if (ZH_ERROR_TOAST_TITLE_RE.test(title)) return title
+    if (isEn && (lines.length > 1 || firstLine.length > maxLength) && title.length <= maxLength && EN_ERROR_TOAST_TITLE_RE.test(title)) {
+      return title
+    }
   }
 
-  if (firstLine.length > ERROR_TOAST_MAX_LENGTH) return '操作失败，请查看详情'
-  return firstLine || '操作失败'
+  if (firstLine.length > maxLength) return t('state.operationFailedSeeDetails')
+  return firstLine || t('state.operationFailed')
 }
 
 function getToastMessage(message: string, type: ToastType): string {
   return type === 'error' ? getErrorToastMessage(message) : message
-}
-
-function isErrorToastTitle(title: string): boolean {
-  return /(?:失败|错误|异常|报错|无法|不能|超时|中断|断开|请先|请输入|已达上限|不存在|已丢失)$/.test(title)
 }
 
 export type SettingsTab = 'general' | 'appearance' | 'agent' | 'skill' | 'api' | 'sync' | 'data' | 'about'
@@ -83,19 +93,53 @@ export function countSuccessfulOutputImages(tasks: TaskRecord[]) {
   return tasks.reduce((count, task) => count + (task.status === 'done' && !isAgentTask(task) ? getGeneratedImageCount(task) : 0), 0)
 }
 
+export function translateAgentProfileValidationError(error: { profile: ApiProfile | null; message: string }) {
+  const profileLabel = error.profile ? `「${error.profile.name}」` : ''
+  const localized = error.profile && error.message.startsWith(profileLabel)
+    ? `「${getApiProfileDisplayName(error.profile)}」${error.message.slice(profileLabel.length)}`
+    : error.message
+  return translateMessage(localized)
+}
+
 export function getAgentProfileValidationError(settings: AppSettings, textProfile = getAgentTextApiProfile(settings), imageProfile = getAgentImageApiProfile(settings)): { profile: ApiProfile | null; message: string } | null {
-  if (textProfile && !isAgentTextModel(textProfile.model) && settings.profiles.some((item) => item.id === textProfile.id && isAgentTextApiProfile(item))) {
-    return { profile: textProfile, message: `「${textProfile.name}」当前使用图像模型。请选择文本模型，或在「设置 → API 配置」中添加文本模型。` }
+  const mode = settings.agentApiConfigMode
+  if (!textProfile) {
+    return {
+      profile: null,
+      message: mode === 'hybrid'
+        ? '混合 Agent 模式需要选择支持 Responses API、Google 或 New API 的文本模型配置。'
+        : '原生 Agent 模式需要使用支持 Responses API 的文本模型配置，或在「设置 → Agent 配置」中切换为「混合」模式。',
+    }
   }
-  if (!textProfile || !isAgentTextApiProfile(textProfile)) {
-    return { profile: textProfile, message: 'Agent 模式需要使用支持 Responses API 的文本模型配置。' }
+  // resolveApiProfileModel 会将多模型 Responses 配置中选中的图像模型降级为 images，图像模型提示需保留原配置的 apiMode
+  const rawTextProfile = !isAgentTextModel(textProfile.model)
+    ? settings.profiles.find((item) => item.id === textProfile.id && item.provider === textProfile.provider)
+    : undefined
+  const textCustomProvider = getCustomProviderDefinition(settings, textProfile.provider)
+  const textIssue = getAgentTextModelIssue(rawTextProfile ?? textProfile, textProfile.model, mode, textCustomProvider)
+  if (textIssue) {
+    if (textIssue.kind === 'image-model') {
+      return { profile: textProfile, message: `「${textProfile.name}」当前使用图像模型。请选择文本模型，或在「设置 → API 配置」中添加文本模型。` }
+    }
+    const message = textIssue.kind === 'unsupported-model'
+      ? `文本模型不受支持：${textIssue.reason}`
+      : `${textIssue.reason}。`
+    return { profile: textProfile, message }
   }
-  const textProfileError = validateApiProfile(textProfile)
+  const textProfileError = validateApiProfile(textProfile, textCustomProvider, { checkImageGenerationModel: mode !== 'hybrid' })
   if (textProfileError) return { profile: textProfile, message: `文本模型 API 配置不完整：${textProfileError}` }
 
-  if (settings.agentApiConfigMode === 'hybrid') {
+  if (mode === 'hybrid') {
     if (!imageProfile) return { profile: null, message: '图像模型 API 配置不存在，请在「设置 → Agent 配置」中选择可用的图像模型配置。' }
-    const imageProfileError = validateApiProfile(imageProfile)
+    const imageCustomProvider = getCustomProviderDefinition(settings, imageProfile.provider)
+    const unsupportedImage = getImageProfileUnsupportedReason(imageProfile, { customProvider: imageCustomProvider })
+    if (unsupportedImage) {
+      if (usesNativeGeminiTextApi(imageProfile) && isGeminiTextModel(imageProfile.model)) {
+        return { profile: imageProfile, message: `「${imageProfile.name}」当前使用文本模型，无法用于生成图像。请选择图像模型，或在「设置 → API 配置」中添加图像模型。` }
+      }
+      return { profile: imageProfile, message: `图像模型不受支持：${unsupportedImage}` }
+    }
+    const imageProfileError = validateApiProfile(imageProfile, imageCustomProvider)
     if (imageProfileError) return { profile: imageProfile, message: `图像模型 API 配置不完整：${imageProfileError}` }
   }
 
@@ -155,9 +199,18 @@ function mergePersistedState(persistedState: unknown, currentState: AppState): A
   const plan = normalizePersistedState(persistedState, currentState)
   if (!plan) return currentState
   if (plan.shouldMigrateAgentConversations) agentConversationMigrationPending = true
+  // 持久化设置尚无 language 字段时，沿用独立的本地语言记录，避免首次水合覆盖原有选择
+  const rawSettings = isPlainRecord(persistedState) && isPlainRecord(persistedState.settings)
+    ? persistedState.settings
+    : null
+  const savedLanguage = rawSettings && !('language' in rawSettings) ? readSavedLanguageMode() : null
+  const settings = savedLanguage
+    ? { ...plan.state.settings, language: savedLanguage }
+    : plan.state.settings
   return {
     ...currentState,
     ...plan.state,
+    settings,
     activeFavoriteCollectionId: null,
     favoritePickerTaskIds: null,
   }
@@ -286,29 +339,32 @@ export interface AppState {
 
   // 界面
   detailTaskId: string | null
-  setDetailTaskId: (id: string | null) => void
-  samePromptWindowPrompt: string | null
-  setSamePromptWindowPrompt: (prompt: string | null) => void
+  detailTaskSource: DetailTaskSource | null
+  detailTaskImageIndex: number
+  setDetailTaskId: (id: string | null, source?: DetailTaskSource | null, imageIndex?: number) => void
+  setDetailTaskImageIndex: (index: number) => void
   lightboxImageId: string | null
   lightboxImageList: string[]
-  lightboxImageIndex: number
   /** 预览参考图时对应的提示词，按图片在列表中的位置取其评论；为空时不显示评论 */
   lightboxCommentPrompt: string | null
   /** 预览参考图时各图片对应的 markup 标注层 image store id；同一参考图在不同任务中的标注不同，需随预览传入 */
   lightboxMarkupIds: Record<string, string | undefined>
   lightboxContext: LightboxContext | null
-  setLightboxImageId: (id: string | null, list?: string[], commentPrompt?: string | null, markupIds?: Record<string, string | undefined>, context?: LightboxContext | null, index?: number) => void
+  setLightboxImageId: (id: string | null, list?: string[], commentPrompt?: string | null, markupIds?: Record<string, string | undefined>, context?: LightboxContext | null) => void
   /** 画板；baseImageSrc 为画布底图，replaceImageId 为完成后要替换的参考图 */
   sketchBoard: SketchBoardRequest | null
   setSketchBoard: (board: SketchBoardRequest | null) => void
   showSettings: boolean
   settingsTabRequest: SettingsTab | null
   setShowSettings: (v: boolean, tab?: SettingsTab) => void
-  galleryViewedBaselineAt: number | null
-  autoRetryFailedTasks: boolean
-  setAutoRetryFailedTasks: (enabled: boolean) => void
+  supportPromptOpen: boolean
+  supportPromptDismissed: boolean
+  supportPromptSkippedForImportedData: boolean
   /** 通过链接添加的参考图 id 到原链接，供只接受链接参考图的自定义服务商使用 */
   imageSourceUrls: Record<string, string>
+  galleryReadStateInitialized: boolean
+  setSupportPromptOpen: (v: boolean) => void
+  dismissSupportPrompt: () => void
 
   // 提示
   toast: { message: string; type: ToastType } | null
@@ -329,8 +385,6 @@ export interface AppState {
     confirmText?: string
     cancelText?: string
     showCancel?: boolean
-    /** 删除确认框可由 Delete 键确认。 */
-    confirmOnDeleteKey?: boolean
     buttons?: Array<{
       label: string
       tone?: 'primary' | 'secondary' | 'danger' | 'warning'
@@ -344,6 +398,7 @@ export interface AppState {
     /** awaitAction 执行期间确认按钮显示的文字 */
     busyText?: string
     action?: (checkboxChecked?: boolean) => void | boolean | Promise<void | boolean>
+    confirmOnDelete?: boolean
     cancelAction?: (checkboxChecked?: boolean) => void
   } | null
   setConfirmDialog: (d: AppState['confirmDialog']) => void
@@ -463,25 +518,29 @@ export const useStore = create<AppState>()(
           return
         }
 
-        if (settings.agentApiConfigMode === 'off' && supportsResponsesApi(activeProfile.provider) && activeProfile.apiMode !== 'responses') {
+        const activeCustomProvider = getCustomProviderDefinition(settings, activeProfile.provider)
+        const resolvedActiveProfile = resolveApiProfileModel(activeProfile, undefined, activeCustomProvider)
+        const activeTextIssue = settings.agentApiConfigMode === 'off'
+          ? getAgentTextModelIssue(activeProfile, resolvedActiveProfile.model, 'off', activeCustomProvider)
+          : null
+        if (activeTextIssue?.kind === 'unsupported-profile' || activeTextIssue?.kind === 'native-gemini-text') {
+          const isUnsupportedNativeText = activeTextIssue.kind === 'native-gemini-text'
+          const profileName = getApiProfileDisplayName(activeProfile)
+          const reasonLine = isUnsupportedNativeText
+            ? t('state.theTextModelSelectedInDoesNot', { profileName })
+            : supportsResponsesApi(activeProfile.provider)
+              ? t('state.usesTheImagesApiWhichOnlyGenerates', { profileName })
+              : t('state.theProviderForDoesNotSupportNative', { profileName })
+          const nativeOption = isUnsupportedNativeText
+            ? t('state.2InSettingsApiConfigurationChooseA')
+            : supportsResponsesApi(activeProfile.provider)
+              ? t('state.2InSettingsApiConfigurationChangeThis')
+              : t('state.2InSettingsApiConfigurationSelectOr')
           state.setConfirmDialog({
-            title: '需要 Responses API 配置',
-            message: `当前配置「${activeProfile.name}」使用的是 Images API，仅支持生成图片，无 Agent 模式需要的对话能力。\n\n请在「设置 → API 配置」中将当前配置调整为 Responses API，或切换/新建一个支持 Responses API 的配置。`,
-            confirmText: '去设置',
-            cancelText: '取消',
-            action: () => {
-              useStore.getState().setShowSettings(true, 'api')
-            },
-          })
-          return
-        }
-
-        if (settings.agentApiConfigMode !== 'off') {
-          state.setConfirmDialog({
-            title: 'Agent API 配置不完整',
-            message: `${agentValidationError.message}\n\n请在「设置 → Agent 配置」中选择或新建可用配置。`,
-            confirmText: '去设置',
-            cancelText: '取消',
+            title: t('state.thisConfigurationDoesNotSupportNativeAgent'),
+            message: `${reasonLine}\n\n${t('state.youCanUseAgentInEitherOf')}\n${nativeOption}`,
+            confirmText: t('state.openAgentConfiguration'),
+            cancelText: t('common.cancel'),
             action: () => {
               useStore.getState().setShowSettings(true, 'agent')
             },
@@ -489,19 +548,26 @@ export const useStore = create<AppState>()(
           return
         }
 
+        const separateConfig = settings.agentApiConfigMode !== 'off'
+        const advice = separateConfig
+          ? t('state.selectOrEditAWorkingConfigurationIn')
+          : t('state.youCanAlsoSetUseSeparateApi')
         state.setConfirmDialog({
-          title: supportsResponsesApi(activeProfile.provider) ? 'Agent API 配置不完整' : '配置不支持 Agent 模式',
-          message: supportsResponsesApi(activeProfile.provider) ? agentValidationError.message : `当前配置「${activeProfile.name}」所属的服务商暂不支持 Agent 模式。Agent 模式需要使用支持 Responses API 的文本模型配置。\n\n请在「设置 → API 配置」中切换或新建一个支持 Responses API 的配置。`,
-          confirmText: '去设置',
-          cancelText: '取消',
+          title: t('state.agentApiConfigurationIsIncomplete'),
+          message: `${translateAgentProfileValidationError(agentValidationError)}\n\n${advice}`,
+          confirmText: t('state.openSettings'),
+          cancelText: t('common.cancel'),
           action: () => {
-            useStore.getState().setShowSettings(true, 'api')
+            useStore.getState().setShowSettings(true, separateConfig ? 'agent' : 'api')
           },
         })
       },
 
       // 设置
-      settings: { ...DEFAULT_SETTINGS },
+      settings: {
+        ...DEFAULT_SETTINGS,
+        language: readSavedLanguageMode() ?? DEFAULT_SETTINGS.language,
+      },
       syncConfig: DEFAULT_SYNC_CONFIG,
       setSyncConfig: (patch) => set((st) => ({
         syncConfig: normalizeSyncConfig({
@@ -530,41 +596,46 @@ export const useStore = create<AppState>()(
       restorePresetProvider: (id) => set((state) => ({
         dismissedPresetProviderIds: state.dismissedPresetProviderIds.filter((item) => item !== id),
       })),
-      setSettings: (s) => set((st) => {
-        const previous = normalizeSettings(st.settings)
-        const incoming = s as Partial<AppSettings>
-        const hasLegacyOverrides = LEGACY_ACTIVE_PROFILE_SETTING_KEYS.some((key) => incoming[key] !== undefined)
-        const merged = normalizeSettings({ ...previous, ...incoming })
-        if (hasLegacyOverrides && incoming.profiles === undefined) {
-          merged.profiles = merged.profiles.map((profile) => {
-            if (profile.id !== merged.activeProfileId) return profile
-            const next = { ...profile }
-            for (const key of LEGACY_ACTIVE_PROFILE_SETTING_KEYS) {
-              const value = incoming[key]
-              if (value === undefined) continue
-              if (key === 'apiMode') {
-                if (value === 'images' || value === 'responses') next.apiMode = value
-              } else {
-                Object.assign(next, { [key]: value })
+      setSettings: (s) => {
+        let changedLanguage: AppSettings['language'] | null = null
+        set((st) => {
+          const previous = normalizeSettings(st.settings)
+          const incoming = s as Partial<AppSettings>
+          const hasLegacyOverrides = LEGACY_ACTIVE_PROFILE_SETTING_KEYS.some((key) => incoming[key] !== undefined)
+          const merged = normalizeSettings({ ...previous, ...incoming })
+          if (hasLegacyOverrides && incoming.profiles === undefined) {
+            merged.profiles = merged.profiles.map((profile) => {
+              if (profile.id !== merged.activeProfileId) return profile
+              const next = { ...profile }
+              for (const key of LEGACY_ACTIVE_PROFILE_SETTING_KEYS) {
+                const value = incoming[key]
+                if (value === undefined) continue
+                if (key === 'apiMode') {
+                  if (value === 'images' || value === 'responses') next.apiMode = value
+                } else {
+                  Object.assign(next, { [key]: value })
+                }
               }
-            }
-            return next
-          })
-        }
-        const effectiveDismissedPresetProviderIds = st.dismissedPresetProviderIds.filter((id) =>
-          !isPresetProviderDeletionPrevented(id, previous.profiles),
-        )
-        const settings = normalizeSettings(enforcePresetConfigPolicy(merged, {
-          dismissedPresetProviderIds: effectiveDismissedPresetProviderIds,
-        }))
-        const shouldClearReusedProfile = st.reusedTaskApiProfileId && settings.activeProfileId === st.reusedTaskApiProfileId
-        return {
-          settings,
-          ...(shouldClearReusedProfile
-            ? { reusedTaskApiProfileId: null, reusedTaskApiProfileName: null, reusedTaskApiProfileMissing: false, reusedTaskApiModel: null }
-            : {}),
-        }
-      }),
+              return next
+            })
+          }
+          const effectiveDismissedPresetProviderIds = st.dismissedPresetProviderIds.filter((id) =>
+            !isPresetProviderDeletionPrevented(id, previous.profiles),
+          )
+          const settings = normalizeSettings(enforcePresetConfigPolicy(merged, {
+            dismissedPresetProviderIds: effectiveDismissedPresetProviderIds,
+          }))
+          if (settings.language !== previous.language) changedLanguage = settings.language
+          const shouldClearReusedProfile = st.reusedTaskApiProfileId && settings.activeProfileId === st.reusedTaskApiProfileId
+          return {
+            settings,
+            ...(shouldClearReusedProfile
+              ? { reusedTaskApiProfileId: null, reusedTaskApiProfileName: null, reusedTaskApiProfileMissing: false, reusedTaskApiModel: null }
+              : {}),
+          }
+        })
+        if (changedLanguage) setLanguageMode(changedLanguage)
+      },
       dismissedCodexCliPrompts: [],
       dismissCodexCliPrompt: (key) => set((st) => ({
         dismissedCodexCliPrompts: st.dismissedCodexCliPrompts.includes(key)
@@ -776,7 +847,7 @@ export const useStore = create<AppState>()(
         }
         return {
           agentConversations: state.agentConversations.map((item) => item === conversation
-            ? { ...item, ...selectAgentBranch(item, roundId), updatedAt: Date.now() } : item),
+            ? { ...item, ...selectAgentBranch(item, roundId) } : item),
           agentInputDrafts: drafts,
           ...(visible ? { agentEditingRoundId: null, ...restoreAgentInputDraftState(drafts, conversationId) } : {}),
         }
@@ -803,7 +874,12 @@ export const useStore = create<AppState>()(
 
       // 任务
       tasks: [],
-      setTasks: (tasks) => set({ tasks }),
+      setTasks: (tasks) => set(() => ({
+        tasks,
+        ...(countSuccessfulOutputImages(tasks) <= SUPPORT_PROMPT_IMAGE_THRESHOLD
+          ? { supportPromptSkippedForImportedData: false }
+          : {}),
+      })),
       favoriteCollections: [createDefaultFavoriteCollection()],
       setFavoriteCollections: (favoriteCollections) => set((state) => {
         const nextCollections = ensureDefaultFavoriteCollection(normalizeFavoriteCollections(favoriteCollections))
@@ -897,31 +973,27 @@ export const useStore = create<AppState>()(
 
       // 界面
       detailTaskId: null,
-      setDetailTaskId: (detailTaskId) => {
+      detailTaskSource: null,
+      detailTaskImageIndex: 0,
+      setDetailTaskId: (detailTaskId, source = null, imageIndex = 0) => {
         if (detailTaskId) dismissAllTooltips()
-        set({ detailTaskId })
+        set({
+          detailTaskId,
+          detailTaskSource: detailTaskId ? source : null,
+          detailTaskImageIndex: detailTaskId ? Math.max(0, imageIndex) : 0,
+        })
       },
-      samePromptWindowPrompt: null,
-      setSamePromptWindowPrompt: (samePromptWindowPrompt) => set({ samePromptWindowPrompt }),
+      setDetailTaskImageIndex: (index) => set({ detailTaskImageIndex: Math.max(0, index) }),
       lightboxImageId: null,
       lightboxImageList: [],
-      lightboxImageIndex: 0,
       lightboxCommentPrompt: null,
       lightboxMarkupIds: {},
       lightboxContext: null,
-      setLightboxImageId: (lightboxImageId, list, commentPrompt = null, markupIds = {}, context = null, index) => {
+      setLightboxImageId: (lightboxImageId, list, commentPrompt = null, markupIds = {}, context = null) => {
         if (lightboxImageId) dismissAllTooltips()
-        const lightboxImageList = list ?? (lightboxImageId ? [lightboxImageId] : [])
-        const inferredIndex = lightboxImageId ? lightboxImageList.indexOf(lightboxImageId) : -1
-        const lightboxImageIndex = lightboxImageId
-          ? typeof index === 'number' && Number.isFinite(index)
-            ? Math.max(0, Math.min(lightboxImageList.length - 1, Math.floor(index)))
-            : Math.max(0, inferredIndex)
-          : 0
         set({
           lightboxImageId,
-          lightboxImageList,
-          lightboxImageIndex,
+          lightboxImageList: list ?? (lightboxImageId ? [lightboxImageId] : []),
           lightboxCommentPrompt: lightboxImageId ? commentPrompt : null,
           lightboxMarkupIds: lightboxImageId ? markupIds : {},
           lightboxContext: lightboxImageId ? context : null,
@@ -942,10 +1014,13 @@ export const useStore = create<AppState>()(
           ...(!showSettings ? { settingsTabRequest: null } : {}),
         })
       },
-      galleryViewedBaselineAt: null,
-      autoRetryFailedTasks: false,
-      setAutoRetryFailedTasks: (autoRetryFailedTasks) => set({ autoRetryFailedTasks }),
+      supportPromptOpen: false,
+      supportPromptDismissed: false,
+      supportPromptSkippedForImportedData: false,
       imageSourceUrls: {},
+      galleryReadStateInitialized: false,
+      setSupportPromptOpen: (supportPromptOpen) => set({ supportPromptOpen }),
+      dismissSupportPrompt: () => set({ supportPromptOpen: false, supportPromptDismissed: true }),
 
       // 提示
       toast: null,
@@ -976,7 +1051,7 @@ export const useStore = create<AppState>()(
             ...restorePrivacyInputState(state.privacyMode.inputSnapshot, state),
           })
           const stopped = state.privacyMode.stoppedBatchPrompts
-          if (stopped > 0) get().showToast(`进入隐私模式时停止了批量提交，${stopped} 条提示词未提交`, 'info')
+          if (stopped > 0) get().showToast(t('state.privacyModeStoppedTheBatchPromptsWere', { count: stopped }), 'info')
           return
         }
 
@@ -1017,10 +1092,10 @@ export const useStore = create<AppState>()(
             settingsModalEpoch: state.settingsModalEpoch + 1,
           }),
           detailTaskId: null,
-          samePromptWindowPrompt: null,
+          detailTaskSource: null,
+          detailTaskImageIndex: 0,
           lightboxImageId: null,
           lightboxImageList: [],
-          lightboxImageIndex: 0,
           lightboxCommentPrompt: null,
           lightboxMarkupIds: {},
           lightboxContext: null,
@@ -1035,7 +1110,7 @@ export const useStore = create<AppState>()(
       name: PERSIST_STORAGE_KEY,
       // 网页版通过包装的 localStorage 在跨标签页同步时抑制回写；客户端改用预加载到内存的 SQLite kv
       storage: createJSONStorage(() => isTauri ? tauriStorage : webLocalStorage),
-      version: 2,
+      version: 3,
       migrate: migratePersistedState,
       partialize: getPersistedState,
       merge: mergePersistedState,

@@ -1,9 +1,14 @@
 import type { AgentApiConfigMode, ApiProfile, AppSettings, CustomProviderDefinition, ReferenceImageEditAction, RetryMode } from '../types'
 import { DEFAULT_AGENT_MAX_TOOL_ROUNDS, DEFAULT_ZIP_DOWNLOAD_ROUTES, ZIP_DOWNLOAD_ROUTE_VALUES } from '../types'
-import { isAgentTextModel, supportsResponsesApi } from '../domain/image/modelCatalog'
+import { supportsResponsesApi } from '../domain/image/modelCatalog'
+import { getUnsupportedModelReason } from '../domain/image/modelSupport'
+import {
+  getAgentTextModelUnsupportedReason,
+  getImageProfileUnsupportedReason,
+  isDedicatedImageModel,
+} from '../lib/modelSupportHelpers'
 import { normalizeBatchPromptConcurrency } from '../lib/batchPrompts'
 import { normalizeStreamPartialImages } from '../lib/defaultApiUrl'
-import { normalizeFontMode } from '../lib/fonts'
 import { isRecord } from '../lib/isRecord'
 import { isPresetConfigOnlyEnabled, isPresetProfile } from '../lib/presetRegistry'
 import { DEFAULT_PRIVACY_MODE_SHORTCUT, normalizeShortcutSetting } from '../lib/keyboardShortcut'
@@ -17,6 +22,7 @@ import {
   resolveApiProfileModel,
   splitModelList,
 } from '../providers/profileConfig'
+import { getProfileOptions } from '../providers/providerOptions'
 
 export { normalizeReasoningEffort, normalizeStreamPartialImages } from '../lib/defaultApiUrl'
 export { getDefaultApiProfileId } from '../providers/profileConfig'
@@ -47,6 +53,7 @@ export const APP_SETTINGS_SCOPE = {
   persistInputOnRestart: 'sync',
   reuseTaskApiProfileTemporarily: 'sync',
   alwaysShowRetryButton: 'sync',
+  showTaskNavigationBar: 'sync',
   saveTasksToActiveFavoriteCollection: 'sync',
   retryMode: 'sync',
   allowPromptRewrite: 'sync',
@@ -57,10 +64,7 @@ export const APP_SETTINGS_SCOPE = {
   enterSubmit: 'sync',
   privacyModeShortcut: 'sync',
   colorMode: 'sync',
-  uiFont: 'sync',
-  uiFontName: 'sync',
-  monoFont: 'sync',
-  monoFontName: 'sync',
+  language: 'sync',
   showBatchPrompt: 'sync',
   batchPromptEnabled: 'sync',
   batchPromptMode: 'sync',
@@ -69,6 +73,9 @@ export const APP_SETTINGS_SCOPE = {
   referenceImageEditAction: 'sync',
   zipDownloadRoutes: 'sync',
   saveLocationMode: 'local',
+  automationEnabled: 'local',
+  downloadFileNameMode: 'local',
+  downloadFileNameText: 'local',
   agentScrollToBottomAfterSubmit: 'sync',
   agentMaxToolRounds: 'sync',
   agentWebSearch: 'sync',
@@ -156,13 +163,12 @@ export function normalizeSettings(input: Partial<AppSettings> | unknown): AppSet
   const active = profiles.find((p) => p.id === activeProfileId) ?? profiles[0]
   const agentApiConfigMode = normalizeAgentApiConfigMode(record.agentApiConfigMode)
   const presetOnly = isPresetConfigOnlyEnabled()
-  const textProfiles = profiles.filter((profile) => isAgentTextApiProfile(profile) && (!presetOnly || isPresetProfile(profile.id)))
+  const textProfiles = profiles.filter((profile) => isAgentTextApiProfile(profile, agentApiConfigMode) && (!presetOnly || isPresetProfile(profile.id)))
   const agentTextProfileId = textProfiles.find((profile) => profile.id === record.agentTextProfileId)?.id
     ?? textProfiles.find((profile) => profile.id === active.id)?.id ?? textProfiles[0]?.id ?? null
   const agentImageProfileId = typeof record.agentImageProfileId === 'string' && profiles.some((p) => p.id === record.agentImageProfileId)
     ? record.agentImageProfileId
     : active.id
-  const downloadFileNameFormat = record.downloadFileNameFormat
 
   return {
     baseUrl: active.baseUrl,
@@ -180,6 +186,7 @@ export function normalizeSettings(input: Partial<AppSettings> | unknown): AppSet
     persistInputOnRestart: typeof record.persistInputOnRestart === 'boolean' ? record.persistInputOnRestart : true,
     reuseTaskApiProfileTemporarily: typeof record.reuseTaskApiProfileTemporarily === 'boolean' ? record.reuseTaskApiProfileTemporarily : false,
     alwaysShowRetryButton: typeof record.alwaysShowRetryButton === 'boolean' ? record.alwaysShowRetryButton : false,
+    showTaskNavigationBar: typeof record.showTaskNavigationBar === 'boolean' ? record.showTaskNavigationBar : true,
     saveTasksToActiveFavoriteCollection: typeof record.saveTasksToActiveFavoriteCollection === 'boolean' ? record.saveTasksToActiveFavoriteCollection : true,
     retryMode: normalizeRetryMode(record.retryMode, record.alwaysShowRetryButton === true),
     allowPromptRewrite: typeof record.allowPromptRewrite === 'boolean' ? record.allowPromptRewrite : false,
@@ -190,10 +197,7 @@ export function normalizeSettings(input: Partial<AppSettings> | unknown): AppSet
     enterSubmit: typeof record.enterSubmit === 'boolean' ? record.enterSubmit : false,
     privacyModeShortcut: normalizeShortcutSetting(record.privacyModeShortcut, DEFAULT_PRIVACY_MODE_SHORTCUT),
     colorMode: record.colorMode === 'light' || record.colorMode === 'dark' ? record.colorMode : 'system',
-    uiFont: normalizeFontMode(record.uiFont),
-    uiFontName: typeof record.uiFontName === 'string' ? record.uiFontName.trim() : '',
-    monoFont: normalizeFontMode(record.monoFont),
-    monoFontName: typeof record.monoFontName === 'string' ? record.monoFontName.trim() : '',
+    language: record.language === 'zh-CN' || record.language === 'en' ? record.language : 'auto',
     showBatchPrompt: typeof record.showBatchPrompt === 'boolean' ? record.showBatchPrompt : false,
     batchPromptEnabled: typeof record.batchPromptEnabled === 'boolean' ? record.batchPromptEnabled : false,
     batchPromptMode: record.batchPromptMode === 'concurrent' ? 'concurrent' : 'queue',
@@ -201,14 +205,10 @@ export function normalizeSettings(input: Partial<AppSettings> | unknown): AppSet
     batchPromptConcurrency: normalizeBatchPromptConcurrency(record.batchPromptConcurrency),
     referenceImageEditAction: normalizeReferenceImageEditAction(record.referenceImageEditAction),
     zipDownloadRoutes: normalizeZipDownloadRoutes(record.zipDownloadRoutes),
-    downloadFileNameFormat: downloadFileNameFormat === 'prefix-timestamp'
-      || downloadFileNameFormat === 'timestamp-suffix'
-      || downloadFileNameFormat === 'prompt-timestamp'
-      || downloadFileNameFormat === 'timestamp-prompt'
-      ? downloadFileNameFormat
-      : 'original',
-    downloadFileNameText: typeof record.downloadFileNameText === 'string' ? record.downloadFileNameText : '',
     saveLocationMode: record.saveLocationMode === 'default' ? 'default' : 'ask',
+    automationEnabled: record.automationEnabled === true,
+    downloadFileNameMode: record.downloadFileNameMode === 'suffix' || record.downloadFileNameMode === 'promptPrefix' || record.downloadFileNameMode === 'promptSuffix' ? record.downloadFileNameMode : 'prefix',
+    downloadFileNameText: typeof record.downloadFileNameText === 'string' ? record.downloadFileNameText : '',
     agentScrollToBottomAfterSubmit: typeof record.agentScrollToBottomAfterSubmit === 'boolean' ? record.agentScrollToBottomAfterSubmit : true,
     agentMaxToolRounds: normalizeAgentMaxToolRounds(record.agentMaxToolRounds),
     agentWebSearch: typeof record.agentWebSearch === 'boolean' ? record.agentWebSearch : false,
@@ -221,18 +221,48 @@ export function normalizeSettings(input: Partial<AppSettings> | unknown): AppSet
   }
 }
 
-function getAgentApiProfile(settings: AppSettings, kind: 'text' | 'image'): ApiProfile | null {
-  const id = settings.agentApiConfigMode === 'off' ? settings.activeProfileId
-    : kind === 'image' && settings.agentApiConfigMode === 'hybrid' ? settings.agentImageProfileId : settings.agentTextProfileId
-  const profile = settings.profiles.find((item) => item.id === id)
-  if (!profile) return null
-  const resolved = resolveApiProfileModel(profile, undefined, getCustomProviderDefinition(settings, profile.provider))
-  if (settings.agentApiConfigMode !== 'off' && (kind === 'text' || settings.agentApiConfigMode === 'native')
-    && isAgentTextApiProfile(profile) && !isAgentTextModel(resolved.model)) {
-    const textModel = splitModelList(profile.model).find(isAgentTextModel)
-    if (textModel) return resolveApiProfileModel(profile, textModel)
+/** 按 Agent 模式解析某个配置实际用于文本或图像请求的模型，供运行时与设置页共用 */
+export function resolveAgentProfile(
+  settings: Pick<AppSettings, 'customProviders'>,
+  profile: ApiProfile,
+  kind: 'text' | 'image',
+  mode: AgentApiConfigMode,
+): ApiProfile {
+  const customProvider = getCustomProviderDefinition(settings, profile.provider)
+  const resolved = resolveApiProfileModel(profile, undefined, customProvider)
+  if (kind === 'image' && mode === 'hybrid') {
+    const isTextProfile = isAgentTextApiProfile(profile, mode)
+    const isUsableImageModel = (model: string) => isTextProfile
+      ? isDedicatedImageModel(profile, model, customProvider)
+      : !getUnsupportedModelReason(profile, model, { role: 'image', customProvider })
+    if (!isUsableImageModel(resolved.model)) {
+      const models = splitModelList(profile.model)
+      const imageModel = models.find(isUsableImageModel)
+      if (imageModel) return resolveApiProfileModel(profile, imageModel, customProvider)
+      if (getImageProfileUnsupportedReason(resolved, { customProvider })) {
+        const fallbackModel = models.find((candidate) =>
+          !getImageProfileUnsupportedReason(resolveApiProfileModel(profile, candidate, customProvider), { customProvider }))
+        if (fallbackModel) return resolveApiProfileModel(profile, fallbackModel, customProvider)
+      }
+    }
+    return resolved
+  }
+  if (mode !== 'off'
+    && isAgentTextApiProfile(profile, mode)
+    && getAgentTextModelUnsupportedReason(profile, resolved.model, mode, customProvider)) {
+    const textModel = splitModelList(profile.model).find((model) => !getAgentTextModelUnsupportedReason(profile, model, mode, customProvider))
+    if (textModel) return resolveApiProfileModel(profile, textModel, customProvider)
   }
   return resolved
+}
+
+function getAgentApiProfile(settings: AppSettings, kind: 'text' | 'image'): ApiProfile | null {
+  const mode = settings.agentApiConfigMode
+  const id = mode === 'off' ? settings.activeProfileId
+    : kind === 'image' && mode === 'hybrid' ? settings.agentImageProfileId : settings.agentTextProfileId
+  const profile = settings.profiles.find((item) => item.id === id)
+  if (!profile) return null
+  return resolveAgentProfile(settings, profile, kind, mode)
 }
 
 export function getAgentTextApiProfile(settings: Partial<AppSettings> | unknown): ApiProfile | null {
@@ -259,7 +289,7 @@ export function getActiveApiProfile(settings: Partial<AppSettings> | unknown, no
     apiMode,
     codexCli: typeof record.codexCli === 'boolean' ? record.codexCli : profile.codexCli,
     apiProxy: typeof record.apiProxy === 'boolean' ? record.apiProxy : profile.apiProxy,
-    streamImages: supportsResponsesApi(profile.provider) && typeof record.streamImages === 'boolean' ? record.streamImages : profile.streamImages,
+    streamImages: getProfileOptions(profile.provider).streaming && typeof record.streamImages === 'boolean' ? record.streamImages : profile.streamImages,
     streamPartialImages: normalizeStreamPartialImages(record.streamPartialImages, profile.streamPartialImages),
   }, undefined, getCustomProviderDefinition(normalized, profile.provider))
 }

@@ -3,12 +3,15 @@ import { useStore, genId, preparingAgentConversations } from '../store/state'
 import { getPersistableTask, putTask } from '../store/persistence'
 import { updateTaskInStore } from '../store/helpers'
 import { stopTaskRequest } from './asyncRecovery'
+import { usesNativeGeminiTextApi } from '../domain/image'
 import { commitTaskDeletion, deleteTask, putAgentConversation } from '../lib/db'
 import { callAgentConversationTitleApi } from '../lib/agentApi'
+import { callGeminiAgentTitleApi } from '../lib/geminiAgentApi'
 import { getAgentRoundPath, uniqueIds } from '../lib/agentConversationState'
 import { getAgentTaskImageSlots, collectAgentRoundOutputImageSlots, getAgentCurrentReferenceId } from '../lib/agentImageReferences'
 import { getPersistableAgentConversations, scrubResponseOutputForDeletedAgentTasks, scrubTaskRawResponsePayloadForDeletedTasks, getAgentFunctionOutputCallIds } from '../lib/agentResponseState'
 import { ensureImageCached } from '../lib/imageCache'
+import { t } from '../lib/i18n'
 import { syncActiveInputDraft } from '../lib/inputDraftState'
 import { stripImageMentionMarkers } from '../lib/promptImageMentions'
 import { AGENT_STOPPED_MESSAGE, getTaskRecoveryKind, createTaskErrorPatch, isTaskActive } from '../lib/taskState'
@@ -69,7 +72,7 @@ export function getDeletedActiveAgentTasks(conversationId: string, roundId: stri
 }
 
 export function createAgentAbortError() {
-  return new DOMException('Agent 请求已停止', 'AbortError')
+  return new DOMException(t('runtimeErrors.agentRequestStopped'), 'AbortError')
 }
 
 export function createAgentRecoveryPauseError() {
@@ -187,6 +190,18 @@ export function appendAgentAssistantMessageContent(conversationId: string, messa
   }))
 }
 
+export function setAgentAssistantMessageContent(conversationId: string, messageId: string, content: string) {
+  updateAgentConversation(conversationId, (current) => ({
+    ...current,
+    updatedAt: Date.now(),
+    messages: current.messages.map((message) =>
+      message.id === messageId && message.content !== content
+        ? { ...message, content }
+        : message,
+    ),
+  }))
+}
+
 export async function generateAgentConversationTitle(
   conversationId: string,
   prompt: string,
@@ -201,12 +216,14 @@ export async function generateAgentConversationTitle(
   })
   try {
     const imageDataUrls = await readAgentImageDataUrls(inputImageIds)
-    const title = await callAgentConversationTitleApi({
-      settings: requestSettings,
-      profile: activeProfile,
-      prompt,
-      imageDataUrls,
-    })
+    const title = usesNativeGeminiTextApi(activeProfile)
+      ? await callGeminiAgentTitleApi({ profile: activeProfile, prompt, imageDataUrls })
+      : await callAgentConversationTitleApi({
+          settings: requestSettings,
+          profile: activeProfile,
+          prompt,
+          imageDataUrls,
+        })
     if (!title || title === fallbackTitle) return
 
     updateAgentConversation(conversationId, (current) => {
@@ -275,7 +292,7 @@ export async function resolveAgentReferenceImages(
     const id = ids?.[Number(slot) - 1]
     const dataUrl = id && await loadImage(id)
     if (!id || !dataUrl) {
-      if (forRequest) throw new Error(`参考图片 ${refId} 已不存在`)
+      if (forRequest) throw new Error(t('runtimeErrors.referenceImageMissing', { refId }))
       continue
     }
     imageIds.push(id)

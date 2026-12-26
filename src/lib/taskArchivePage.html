@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Task archive</title>
+  <style>
+    :root { color-scheme:dark; font-family:system-ui,sans-serif; background:#111827; color:#e5e7eb }
+    * { box-sizing:border-box }
+    body { margin:0; padding:16px }
+    button { border:1px solid #374151; background:#1f2937; color:inherit; border-radius:8px; padding:8px 12px; cursor:pointer }
+    button:hover { background:#374151 }
+    button:disabled { opacity:.4; cursor:default }
+    .toolbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; position:sticky; top:0; z-index:2; background:#111827ee; padding:12px 0; backdrop-filter:blur(12px) }
+    #items.grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr)); gap:12px }
+    #items.list { display:grid; gap:10px }
+    .card { min-width:0; border:1px solid #374151; background:#1f2937; border-radius:12px; overflow:hidden }
+    .list .card { display:grid; grid-template-columns:minmax(220px,30%) 1fr }
+    .media { min-width:0; background:#0b1220; padding:10px }
+    .outputs,.references { display:flex; gap:6px; overflow-x:auto }
+    .outputs img { width:100%; min-width:140px; height:190px; object-fit:contain }
+    .references { margin-top:8px }
+    .references img { width:64px; height:64px; object-fit:contain }
+    img { cursor:zoom-in; border-radius:6px }
+    .body { padding:12px; min-width:0 }
+    .prompt { width:100%; text-align:left; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+    .meta { font-size:12px; color:#9ca3af; line-height:1.8; margin:10px 0 }
+    details { font-size:12px; color:#9ca3af; margin-top:10px }
+    pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; line-height:1.6 }
+    .pager { display:flex; align-items:center; justify-content:center; gap:12px; margin:24px }
+    dialog { border:1px solid #4b5563; border-radius:16px; background:#1f2937; color:inherit; width:min(90vw,900px); max-height:90vh; padding:20px }
+    dialog::backdrop { background:#000b; backdrop-filter:blur(6px) }
+    dialog header { display:flex; justify-content:flex-end; margin-bottom:12px }
+    #preview { display:block; max-width:100%; max-height:75vh; margin:auto; object-fit:contain; cursor:default }
+    @media(max-width:600px) { body { padding:10px } .list .card { grid-template-columns:1fr } }
+  </style>
+</head>
+<body>
+  <header class="toolbar"><strong id="heading"></strong><div><button id="grid"></button> <button id="list"></button></div></header>
+  <main id="items" class="grid"></main>
+  <nav class="pager"><button id="prev" aria-label="Previous">‹</button><span id="page"></span><button id="next" aria-label="Next">›</button></nav>
+  <dialog id="modal"><header><button id="close"></button></header><div id="content"></div></dialog>
+  <script id="archive" type="application/json">__TASK_ARCHIVE_DATA__</script>
+  <div id="archive-images" hidden>__TASK_ARCHIVE_IMAGES__</div>
+  <script>
+    'use strict'
+    const source = document.getElementById('archive')
+    const data = JSON.parse(source.textContent)
+    source.remove()
+    document.documentElement.lang = data.language
+    document.title = data.labels.title
+    const root = document.getElementById('items')
+    const modal = document.getElementById('modal')
+    const content = document.getElementById('content')
+    const imageNodes = new Map(Array.from(document.querySelectorAll('[data-image-id]'), (node) => [node.dataset.imageId, node]))
+    const loadedImages = new Map()
+    const urls = new Map()
+    let previewUrl = ''
+    let observer = null
+    let page = 0
+    let mode = 'grid'
+    const size = 24
+    const pages = Math.max(1, Math.ceil(data.records.length / size))
+    const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]))
+    const date = (value) => value ? new Date(value).toLocaleString(data.language) : '—'
+    const blobUrl = (id) => {
+      const value = imageNodes.get(id)?.textContent || ''
+      if (!value) return ''
+      const comma = value.indexOf(',')
+      const header = value.slice(0, comma)
+      const decoded = header.includes(';base64') ? atob(value.slice(comma + 1)) : decodeURIComponent(value.slice(comma + 1))
+      const bytes = Uint8Array.from(decoded, (c) => c.charCodeAt(0))
+      imageNodes.get(id).textContent = ''
+      imageNodes.delete(id)
+      loadedImages.set(id, value)
+      return URL.createObjectURL(new Blob([bytes], { type:header.slice(5).split(';')[0] }))
+    }
+    const closePreview = () => {
+      content.replaceChildren()
+      if (previewUrl) URL.revokeObjectURL(previewUrl)
+      previewUrl = ''
+    }
+    const releasePage = () => {
+      if (observer) observer.disconnect()
+      root.querySelectorAll('img').forEach((img) => img.removeAttribute('src'))
+      urls.forEach((url) => URL.revokeObjectURL(url))
+      urls.clear()
+      loadedImages.forEach((value, id) => {
+        const node = document.querySelector('[data-image-id="' + esc(id) + '"]')
+        if (node) node.textContent = value
+      })
+      loadedImages.clear()
+    }
+    const load = (img) => {
+      const id = img.dataset.image
+      if (!urls.has(id)) urls.set(id, blobUrl(id))
+      const url = urls.get(id)
+      if (url) img.src = url
+    }
+    const image = (id) => '<img data-image="' + esc(id) + '" loading="lazy" alt="">'
+    const render = () => {
+      releasePage()
+      root.className = mode
+      root.innerHTML = data.records.slice(page * size, (page + 1) * size).map((task, idx) => {
+        const rate = task.rate == null ? '—' : (task.rate * 100).toFixed(1) + '%'
+        return '<article class="card"><div class="media"><div class="outputs" aria-label="' + esc(data.labels.outputs) + '">' + task.outputs.map(image).join('') + '</div><div class="references" aria-label="' + esc(data.labels.references) + '">' + task.references.map(image).join('') + '</div></div><div class="body"><button class="prompt" data-prompt="' + (page * size + idx) + '">' + esc(task.prompt || 'Prompt') + '</button><div class="meta">' + esc(data.labels.requested) + ': ' + esc(date(task.createdAt)) + '<br>' + esc(data.labels[task.status] || task.status) + ' · ' + esc(data.labels.failures) + ': ' + task.failures + '<br>' + esc(data.labels.rate) + ': ' + rate + '<br>' + esc(data.labels.finished) + ': ' + esc(date(task.finishedAt)) + '</div><details><summary>' + esc(data.labels.params) + '</summary><pre>' + esc(JSON.stringify(task.params, null, 2)) + '</pre></details></div></article>'
+      }).join('')
+      document.getElementById('page').textContent = (page + 1) + ' / ' + pages
+      document.getElementById('prev').disabled = page === 0
+      document.getElementById('next').disabled = page === pages - 1
+      const images = root.querySelectorAll('img')
+      if ('IntersectionObserver' in window) {
+        observer = new IntersectionObserver((entries) => entries.forEach((entry) => {
+          if (!entry.isIntersecting) return
+          load(entry.target)
+          observer.unobserve(entry.target)
+        }), { rootMargin:'200px' })
+        images.forEach((img) => observer.observe(img))
+      } else images.forEach(load)
+    }
+    document.getElementById('heading').textContent = data.labels.title
+    document.getElementById('grid').textContent = data.labels.grid
+    document.getElementById('list').textContent = data.labels.list
+    document.getElementById('close').textContent = data.labels.close
+    document.getElementById('grid').onclick = () => { mode = 'grid'; render() }
+    document.getElementById('list').onclick = () => { mode = 'list'; render() }
+    document.getElementById('prev').onclick = () => { page = Math.max(0, page - 1); render(); window.scrollTo(0, 0) }
+    document.getElementById('next').onclick = () => { page = Math.min(pages - 1, page + 1); render(); window.scrollTo(0, 0) }
+    document.getElementById('close').onclick = () => modal.close()
+    modal.addEventListener('close', closePreview)
+    modal.addEventListener('click', (event) => { if (event.target === modal) modal.close() })
+    root.addEventListener('click', (event) => {
+      const target = event.target.closest('[data-image], [data-prompt]')
+      if (!target) return
+      closePreview()
+      if (target.dataset.image) {
+        previewUrl = blobUrl(target.dataset.image)
+        const img = document.createElement('img')
+        img.id = 'preview'
+        img.alt = ''
+        img.src = previewUrl
+        content.append(img)
+      } else {
+        const text = document.createElement('pre')
+        text.textContent = data.records[Number(target.dataset.prompt)].prompt
+        content.append(text)
+      }
+      modal.showModal()
+    })
+    window.addEventListener('pagehide', () => { closePreview(); releasePage() })
+    window.addEventListener('pageshow', (event) => { if (event.persisted) render() })
+    render()
+  </script>
+</body>
+</html>

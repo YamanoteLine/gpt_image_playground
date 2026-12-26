@@ -24,6 +24,7 @@ export function createRunningTask(profile: ApiProfile, prepared: ReturnType<type
     transparentOutput: transparent?.transparentOutput,
     transparentPrompt: transparent?.effectivePrompt,
     outputImages: [],
+    viewed: false,
     status: 'running',
     error: null,
     finishedAt: null,
@@ -35,19 +36,6 @@ type ActualParams = Partial<TaskParams>
 
 export function getGeneratedImageCount(task: Pick<TaskRecord, 'outputImages' | 'remoteOutputs'>) {
   return task.outputImages.length + (task.remoteOutputs?.length ?? 0)
-}
-
-export function isGalleryTask(task: Pick<TaskRecord, 'sourceMode' | 'agentConversationId' | 'agentRoundId'>) {
-  return task.sourceMode !== 'agent' && !task.agentConversationId && !task.agentRoundId
-}
-
-/** 用首次启动时间作为历史任务基线，避免逐条改写大量旧记录。 */
-export function isGalleryTaskViewed(task: TaskRecord, baselineAt: number | null) {
-  if (task.galleryViewed === true) return true
-  if (task.galleryViewed === false) return false
-  if (!isGalleryTask(task) || task.status !== 'done' || baselineAt === null) return false
-  const completedAt = task.finishedAt ?? task.createdAt
-  return Number.isFinite(completedAt) && completedAt <= baselineAt
 }
 
 export function getTaskOutputSlots(task: TaskRecord) {
@@ -89,7 +77,7 @@ export function getTaskAsyncJob(task: TaskRecord): TaskAsyncJob | null {
 }
 
 /** 仅在持久化加载/保存边界调用，将历史 fal* / custom* 字段归一到 asyncJob。 */
-export function normalizeTaskAsyncJob(task: TaskRecord): TaskRecord {
+function normalizeTaskAsyncJob(task: TaskRecord): TaskRecord {
   const job = getTaskAsyncJob(task) ?? undefined
   const normalizedJob = job && (task.status === 'done' || task.error === AGENT_STOPPED_MESSAGE) && job.recoverable
     ? { ...job, recoverable: false }
@@ -112,6 +100,7 @@ export function createTaskDonePatch(task: TaskRecord, now: number) {
     error: null,
     finishedAt: now,
     elapsed: now - (task.startedAt ?? task.createdAt),
+    ...(task.viewed !== undefined && { viewed: task.viewed }),
   }
 }
 

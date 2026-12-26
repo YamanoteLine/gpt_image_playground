@@ -2,8 +2,8 @@ import 'core-js/actual/array/at'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import 'streamdown/styles.css'
-import 'katex/dist/katex.min.css'
 import './index.css'
+import { getAppBase } from './lib/appBase'
 import { getProxySetting } from './lib/networkProxy'
 import { installBrowserBehaviorGuards, installExternalLinkHandler, isTauri, TITLEBAR_HEIGHT } from './lib/platform'
 import { installTauriLog } from './lib/tauriLog'
@@ -36,7 +36,7 @@ if (isTauri) {
 if (!isTauri && 'serviceWorker' in navigator) {
   if (import.meta.env.PROD) {
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`).catch((error) => {
+      navigator.serviceWorker.register(`${getAppBase()}sw.js`).catch((error) => {
         console.error('Service worker registration failed:', error)
       })
     })

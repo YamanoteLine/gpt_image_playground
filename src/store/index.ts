@@ -7,8 +7,8 @@ setAgentRecoveryContinuationHandler(continueRecoveredAgentRound)
 
 export { useStore, deleteImageIfUnreferenced, getPersistedState, getErrorToastMessage, isAgentTask, countSuccessfulOutputImages, type SettingsTab } from './state'
 export {
-  updateTaskInStore, markGalleryTaskViewed, getCodexCliPromptKey, showCodexCliPrompt,
-  taskHasOutputErrors, taskMatchesFilterStatus, taskMatchesSearchQuery, getTaskApiProfile,
+  updateTaskInStore, getCodexCliPromptKey, showCodexCliPrompt,
+  taskHasOutputErrors, taskMatchesFilterStatus, taskMatchesSearchQuery, getFilteredGalleryTasks, getTaskApiProfile, markTaskViewed,
 } from './helpers'
 export { submitTask, retryTask, reuseConfig, editOutputs, stopBatchPrompts, waitForTaskSettled, type SubmitInput } from '../runtime/taskRunner'
 export {
@@ -18,7 +18,7 @@ export {
 export { submitAgentMessage, retryAgentMessage, editAgentRoundMessage, stopAgentResponse } from '../runtime/agentOrchestrator'
 export { createFavoriteCollection, renameFavoriteCollection, updateTasksFavoriteCollections, deleteFavoriteCollection } from '../runtime/favorites'
 export {
-  initStore, exportData, exportTaskArchive, importData, clearData, setPresetImportedSettings, restoreExplicitPresetConfig, addImageFromFile, createInputImageFromFile, addImageFromUrl,
+  initStore, exportData, importData, clearData, setPresetImportedSettings, restoreExplicitPresetConfig, addImageFromFile, createInputImageFromFile, addImageFromUrl,
   type ClearOptions, type ExportOptions, type ImportOptions,
 } from '../runtime/dataTransfer'
 export {

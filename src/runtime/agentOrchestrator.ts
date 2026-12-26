@@ -1,5 +1,5 @@
 import type { AgentMessage, AgentRound, ApiProfile, AppSettings, ResponsesOutputItem, TaskParams, TaskRecord } from '../types'
-import { useStore, genId, getAgentProfileValidationError, createAgentConversationTitle } from '../store/state'
+import { useStore, genId, getAgentProfileValidationError, translateAgentProfileValidationError, createAgentConversationTitle } from '../store/state'
 import { putTask } from '../store/persistence'
 import {
   getTaskApiProfile, updateTaskInStore, deleteUnreferencedImageIds, storeAgentImageResult, persistTaskStreamPartialImage,
@@ -7,17 +7,19 @@ import {
 } from '../store/helpers'
 import { getTaskQueueCallbacks, pauseTaskForRecovery, taskRequestControllers } from './asyncRecovery'
 import { createSettingsForApiProfile, getAgentImageApiProfile, getAgentTextApiProfile, normalizeAgentMaxToolRounds, normalizeSettings } from '../store/settingsSchema'
-import { getImageSearchPreferences, prepareAgentImageRequest, type prepareImageRequest } from '../domain/image'
+import { getImageSearchPreferences, prepareAgentImageRequest, usesNativeGeminiTextApi, type prepareImageRequest } from '../domain/image'
 import { getProfileById, splitModelList } from '../providers/profileConfig'
 import { callImageApi } from '../providers/registry'
 import { IMAGE_FETCH_CORS_HINT } from '../providers/imagePipeline'
 import { callAgentResponsesApi, callBatchImageSingle, getHybridAgentImage, parseBatchImageCallArguments, parseSingleImageCallArguments, type AgentApiResult, type AgentApiResultImage } from '../lib/agentApi'
+import { callGeminiAgentApi } from '../lib/geminiAgentApi'
 import { createAgentRound, getActiveAgentRounds, getAgentAssistantMessage, getAgentInputHistory, selectAgentBranch, uniqueIds } from '../lib/agentConversationState'
 import { extractAgentReferenceIds, setAgentRoundOutputTaskIds } from '../lib/agentImageReferences'
 import { buildAgentApiInput, buildAgentContinuationInput } from '../lib/agentInputBuilder'
 import { canonicalizeBatchFunctionCallArguments, countResponseToolCalls, createReadyAgentRecoveredToolState, getAgentRecoveredFailureError, getAgentRecoveredToolCallCount, mergeResponseOutputItems, scrubResponseOutputForDeletedAgentTasks } from '../lib/agentResponseState'
 import { validateMaskMatchesImage } from '../lib/canvasImage'
 import { storeImage } from '../lib/db'
+import { t } from '../lib/i18n'
 import { cacheImage, ensureImageCached } from '../lib/imageCache'
 import { agentDraftKey, clearInputDraftState, isAgentEditComposerCurrent, syncActiveInputDraft } from '../lib/inputDraftState'
 import { persistTaskInputImages } from '../lib/inputImages'
@@ -25,7 +27,7 @@ import { orderInputImagesForMask } from '../lib/mask'
 import { replaceImageMentionsForApi, stripImageMentionMarkers } from '../lib/promptImageMentions'
 import { AGENT_STOPPED_MESSAGE, createRunningTask, createTaskDonePatch, createTaskErrorPatch, getGeneratedImageCount, getTaskRecoveryKind } from '../lib/taskState'
 import {
-  agentRuntime, persistTaskDeletionCleanup, scrubAgentOutputPayloadsForDeletedTasks, appendAgentAssistantMessageContent, appendAgentRecoveredToolOutputs,
+  agentRuntime, persistTaskDeletionCleanup, scrubAgentOutputPayloadsForDeletedTasks, appendAgentAssistantMessageContent, setAgentAssistantMessageContent, appendAgentRecoveredToolOutputs,
   createAgentAbortError, createAgentRecoveryPauseError, generateAgentConversationTitle, getActiveAgentConversation,
   getAgentRoundControllerKey, getDeletedActiveAgentTasks, hasActiveAgentRoundController, isAgentRecoveryPauseError,
   isConversationPreparing, markAgentRoundStopped, markAgentRoundTasksFailed,
@@ -62,13 +64,13 @@ export function stopAgentResponse(conversationId = useStore.getState().activeAge
   if (controller) {
     controller.abort()
     if (markAgentRoundStopped(conversationId, runningRound.id)) {
-      useStore.getState().showToast('已停止生成', 'info')
+      useStore.getState().showToast(t('agentOrchestrator.generationStopped'), 'info')
     }
     return
   }
 
   markAgentRoundStopped(conversationId, runningRound.id)
-  useStore.getState().showToast('已停止生成', 'info')
+  useStore.getState().showToast(t('agentOrchestrator.generationStopped'), 'info')
 }
 
 export async function continueRecoveredAgentRound(taskId: string) {
@@ -96,7 +98,7 @@ export async function continueRecoveredAgentRound(taskId: string) {
             : currentRound,
         ),
       }))
-      if (!isConversationHiddenByPrivacyMode(conversation.id)) showTaskCompletionNotification('Agent 回复失败', '请回到应用查看详情。', 'task-failure')
+      if (!isConversationHiddenByPrivacyMode(conversation.id)) showTaskCompletionNotification(t('agentOrchestrator.agentReplyFailed'), t('common.openTheAppForDetails'), 'task-failure')
     }
 
     const roundTasks = latestState.tasks.filter((item) => item.agentRoundId === round.id && item.agentConversationId === conversation.id)
@@ -215,7 +217,7 @@ export async function editAgentRoundMessage(conversationId: string, round: Agent
     console.warn('读取待编辑消息的附件失败', err)
     const latest = useStore.getState()
     if (pendingAgentEdit === request && isAgentEditComposerCurrent(initial, latest)) {
-      latest.showToast(err instanceof Error ? err.message : '读取消息图片失败，请重新编辑', 'error')
+      latest.showToast(err instanceof Error ? err.message : t('agentOrchestrator.couldNotLoadImagesForThisMessage'), 'error')
     }
   } finally {
     if (pendingAgentEdit === request) pendingAgentEdit = null
@@ -224,13 +226,13 @@ export async function editAgentRoundMessage(conversationId: string, round: Agent
 
 function getAgentRequestProfiles(state: ReturnType<typeof useStore.getState>) {
   if (state.batchProgress) {
-    state.showToast('画廊批量任务进行中，请等待完成或回到画廊停止后再提交', 'error')
+    state.showToast(t('agentOrchestrator.waitForTheGalleryBatchToFinish'), 'error')
     return
   }
   const normalizedSettings = normalizeSettings(state.settings)
   const error = getAgentProfileValidationError(normalizedSettings)
   if (error) {
-    state.showToast(`请先完善 Agent API 配置：${error.message}`, 'error')
+    state.showToast(t('agentOrchestrator.completeTheAgentApiConfigurationFirst', { message: translateAgentProfileValidationError(error) }), 'error')
     state.setShowSettings(true, normalizedSettings.agentApiConfigMode === 'off' ? 'api' : 'agent')
     return
   }
@@ -245,7 +247,7 @@ export async function submitAgentMessage() {
   const state = useStore.getState()
   const { prompt, inputImages, maskDraft, params, showToast } = state
   if (pendingAgentEdit && isAgentEditComposerCurrent(pendingAgentEdit.initial, state)) {
-    showToast('正在读取待编辑消息的图片，请稍候', 'info')
+    showToast(t('agentOrchestrator.loadingImagesForThisMessage'), 'info')
     return
   }
   const profiles = getAgentRequestProfiles(state)
@@ -259,13 +261,13 @@ export async function submitAgentMessage() {
 
   const trimmedPrompt = prompt.trim()
   if (!trimmedPrompt) {
-    showToast('请输入消息', 'error')
+    showToast(t('agentOrchestrator.enterAMessage'), 'error')
     return
   }
 
   const conversation = getActiveAgentConversation()
   if (isConversationPreparing(conversation.id) || conversation.rounds.some((round) => round.status === 'running')) {
-    showToast('请等待生成完成，或先停止生成', 'info')
+    showToast(t('agentOrchestrator.waitForGenerationToFinishOrStop'), 'info')
     return
   }
 
@@ -379,12 +381,12 @@ export async function retryAgentMessage(conversationId: string, roundId: string,
     ? conversation?.messages.find((message) => message.id === sourceRound.userMessageId) ?? null
     : null
   if (!conversation || !sourceRound || !sourceUserMessage) {
-    showToast('找不到要重新生成的 Agent 消息', 'error')
+    showToast(t('agentOrchestrator.couldNotFindTheAgentMessageTo'), 'error')
     return
   }
 
   if (isConversationPreparing(conversation.id) || conversation.rounds.some((round) => round.status === 'running')) {
-    showToast('请等待生成完成，或先停止生成', 'info')
+    showToast(t('agentOrchestrator.waitForGenerationToFinishOrStop'), 'info')
     return
   }
 
@@ -716,7 +718,7 @@ async function executeHybridSingleImageCall(ctx: RoundContext, tasks: TaskManage
 }
 
 async function executeBatchItem(ctx: RoundContext, tasks: TaskManager, call: PreparedToolCall) {
-  const hybrid = ctx.requestSettings.agentApiConfigMode === 'hybrid'
+  const hybrid = ctx.requestSettings.agentApiConfigMode === 'hybrid' || usesNativeGeminiTextApi(ctx.activeProfile)
   const signal = ctx.controller.signal
   let committed = false
   const result = hybrid ? { batchItemId: call.item.id, ...await requestHybridImage(ctx, call) } : await callBatchImageSingle({
@@ -785,15 +787,28 @@ async function executeBatchImageCall(ctx: RoundContext, tasks: TaskManager, fc: 
   return JSON.stringify({ images })
 }
 
+const KNOWN_HYBRID_TOOLS = ['generate_image', 'generate_image_batch', 'continue_generation'] as const
+
 async function executeHybridToolCalls(ctx: RoundContext, tasks: TaskManager, items: ResponsesOutputItem[]) {
   const calls = items.filter((item) => item.type === 'function_call')
   const outputs: ResponsesOutputItem[] = []
-  for (const name of ['generate_image', 'generate_image_batch', 'continue_generation']) {
+  for (const name of KNOWN_HYBRID_TOOLS) {
     for (const fc of calls.filter((item) => item.name === name)) {
       const output = name === 'generate_image' ? await executeHybridSingleImageCall(ctx, tasks, fc)
         : name === 'generate_image_batch' ? await executeBatchImageCall(ctx, tasks, fc)
         : JSON.stringify({ status: 'continued' })
       if (output != null) outputs.push({ type: 'function_call_output', call_id: fc.call_id, output })
+    }
+  }
+  // 本步存在已知工具续写时，为同行未声明的函数调用补齐错误输出，避免续写请求出现调用与响应数量不匹配
+  if (outputs.length > 0) {
+    for (const fc of calls) {
+      if (!fc.call_id || KNOWN_HYBRID_TOOLS.includes(fc.name as typeof KNOWN_HYBRID_TOOLS[number])) continue
+      outputs.push({
+        type: 'function_call_output',
+        call_id: fc.call_id,
+        output: JSON.stringify({ error: `Unsupported tool: ${fc.name || 'unknown'}` }),
+      })
     }
   }
   return outputs
@@ -819,53 +834,64 @@ async function requestAgentTurn(ctx: RoundContext, tasks: TaskManager) {
   const signal = ctx.controller.signal
   const textBefore = ctx.accumulatedText
   let streamedOutput: ResponsesOutputItem[] = []
-  const result = await callAgentResponsesApi({
-    referenceCount: ctx.round.inputImageIds.length,
-    settings: ctx.requestSettings,
-    profile: ctx.activeProfile,
-    params: ctx.roundRequest.params,
-    prepared: ctx.roundRequest,
-    input: ctx.apiInputForTurn,
-    maskDataUrl: ctx.maskDataUrl,
-    signal,
-    ...(ctx.shouldStreamAssistantMessage && {
-      onTextDelta: (delta) => {
-        if (signal.aborted) return
-        if (ctx.pendingToolTextSeparator && delta && ctx.accumulatedText.trim()) {
-          ctx.accumulatedText += '\n\n'
-          appendAgentAssistantMessageContent(ctx.conversationId, ctx.assistantMessageId, '\n\n')
-        }
-        ctx.pendingToolTextSeparator = false
-        ctx.accumulatedText += delta
-        appendAgentAssistantMessageContent(ctx.conversationId, ctx.assistantMessageId, delta)
-      },
-      onOutputItems: (items) => {
-        if (signal.aborted) return
-        streamedOutput = canonicalizeBatchFunctionCallArguments(items)
-        const responseOutput = mergeResponseOutputItems(ctx.accumulatedOutputItems, streamedOutput)
-        updateAgentConversation(ctx.conversationId, (current) => ({
-          ...current,
-          rounds: current.rounds.map((round) => round.id === ctx.roundId ? { ...round, responseOutput } : round),
-        }))
-      },
-      onImageToolStarted: async ({ toolCallId }) => {
-        if (!signal.aborted) await tasks.ensureStreamingAgentTask(toolCallId)
-      },
-      onImagePartialImage: async ({ toolCallId, image, partialImageIndex }) => {
-        if (signal.aborted) return
-        const taskId = await tasks.ensureStreamingAgentTask(toolCallId)
-        showPartialImage(ctx, taskId, image, partialImageIndex)
-      },
-      onImageToolCompleted: async (image) => {
-        if (!signal.aborted) await tasks.completeAgentImageTask(image)
-      },
-      onImageToolFailed: async ({ toolCallId, error }) => {
-        if (signal.aborted) return
-        await tasks.ensureStreamingAgentTask(toolCallId)
-        if (!signal.aborted) tasks.failAgentImageTask(toolCallId, error)
-      },
-    }),
-  })
+  const streamCallbacks = ctx.shouldStreamAssistantMessage ? {
+    onTextDelta: (delta: string) => {
+      if (signal.aborted) return
+      if (ctx.pendingToolTextSeparator && delta && ctx.accumulatedText.trim()) {
+        ctx.accumulatedText += '\n\n'
+        appendAgentAssistantMessageContent(ctx.conversationId, ctx.assistantMessageId, '\n\n')
+      }
+      ctx.pendingToolTextSeparator = false
+      ctx.accumulatedText += delta
+      appendAgentAssistantMessageContent(ctx.conversationId, ctx.assistantMessageId, delta)
+    },
+    onOutputItems: (items: ResponsesOutputItem[]) => {
+      if (signal.aborted) return
+      streamedOutput = canonicalizeBatchFunctionCallArguments(items)
+      const responseOutput = mergeResponseOutputItems(ctx.accumulatedOutputItems, streamedOutput)
+      updateAgentConversation(ctx.conversationId, (current) => ({
+        ...current,
+        rounds: current.rounds.map((round) => round.id === ctx.roundId ? { ...round, responseOutput } : round),
+      }))
+    },
+  } : {}
+  const result = usesNativeGeminiTextApi(ctx.activeProfile)
+    ? await callGeminiAgentApi({
+        settings: ctx.requestSettings,
+        profile: ctx.activeProfile,
+        input: ctx.apiInputForTurn,
+        signal,
+        ...streamCallbacks,
+      })
+    : await callAgentResponsesApi({
+        referenceCount: ctx.round.inputImageIds.length,
+        settings: ctx.requestSettings,
+        profile: ctx.activeProfile,
+        params: ctx.roundRequest.params,
+        prepared: ctx.roundRequest,
+        input: ctx.apiInputForTurn,
+        maskDataUrl: ctx.maskDataUrl,
+        signal,
+        ...streamCallbacks,
+        ...(ctx.shouldStreamAssistantMessage && {
+          onImageToolStarted: async ({ toolCallId }) => {
+            if (!signal.aborted) await tasks.ensureStreamingAgentTask(toolCallId)
+          },
+          onImagePartialImage: async ({ toolCallId, image, partialImageIndex }) => {
+            if (signal.aborted) return
+            const taskId = await tasks.ensureStreamingAgentTask(toolCallId)
+            showPartialImage(ctx, taskId, image, partialImageIndex)
+          },
+          onImageToolCompleted: async (image) => {
+            if (!signal.aborted) await tasks.completeAgentImageTask(image)
+          },
+          onImageToolFailed: async ({ toolCallId, error }) => {
+            if (signal.aborted) return
+            await tasks.ensureStreamingAgentTask(toolCallId)
+            if (!signal.aborted) tasks.failAgentImageTask(toolCallId, error)
+          },
+        }),
+      })
   if (signal.aborted) throw createAgentAbortError()
 
   ctx.lastResponseId = result.responseId ?? ctx.lastResponseId
@@ -875,12 +901,17 @@ async function requestAgentTurn(ctx: RoundContext, tasks: TaskManager) {
   ctx.accumulatedOutputItems = mergeResponseOutputItems(ctx.accumulatedOutputItems, output)
   saveRoundOutput(ctx, ctx.accumulatedOutputItems)
   const text = result.text.trim()
+  const streamedSegment = ctx.accumulatedText.slice(textBefore.length).trim()
   if (text && ctx.accumulatedText === textBefore) {
     const delta = ctx.accumulatedText ? `\n\n${text}` : text
     ctx.accumulatedText += delta
     if (ctx.shouldStreamAssistantMessage) appendAgentAssistantMessageContent(ctx.conversationId, ctx.assistantMessageId, delta)
+  } else if (ctx.shouldStreamAssistantMessage && text && text !== streamedSegment) {
+    const prefix = textBefore.trimEnd()
+    ctx.accumulatedText = prefix ? `${prefix}\n\n${text}` : text
+    setAgentAssistantMessageContent(ctx.conversationId, ctx.assistantMessageId, ctx.accumulatedText)
   }
-  const segment = ctx.accumulatedText.slice(textBefore.length).trim()
+  const segment = text || streamedSegment
   if (segment) ctx.textSegments.push(segment)
   return { result, output }
 }
@@ -928,7 +959,7 @@ async function storeNativeImages(ctx: RoundContext, tasks: TaskManager, result: 
     tasks.attachTaskToAgentRound(task.id)
     await putTask(task)
   }
-  if (result.rawResponsePayload) {
+  if (result.rawResponsePayload && ctx.requestSettings.agentApiConfigMode !== 'hybrid') {
     for (const id of tasks.streamingTaskIds) {
       const task = useStore.getState().tasks.find((item) => item.id === id)
       if (task && !task.rawResponsePayload) updateTaskInStore(id, { rawResponsePayload: result.rawResponsePayload })
@@ -949,8 +980,8 @@ async function runAgentTurns(ctx: RoundContext, tasks: TaskManager) {
     const ids = new Set(replies.map((item) => item.call_id))
     const effective = merged.filter((item) => item.type === 'function_call_output' && item.call_id && ids.has(item.call_id))
     saveRoundOutput(ctx, merged)
+    ctx.accumulatedOutputItems = merged
     if (!effective.length) {
-      ctx.accumulatedOutputItems = merged
       return
     }
     if (ctx.toolCallsUsed >= ctx.maxToolCalls) {
@@ -970,7 +1001,6 @@ async function runAgentTurns(ctx: RoundContext, tasks: TaskManager) {
       maxToolCalls: ctx.maxToolCalls,
       loadImage: ensureImageCached,
     })
-    ctx.accumulatedOutputItems = merged
     ctx.pendingToolTextSeparator = true
   }
 }
@@ -995,7 +1025,7 @@ function finishAgentRound(ctx: RoundContext, tasks: TaskManager) {
   const missingDownloads = roundTasks.some((task) => task.remoteOutputs?.length)
   const hasGenerationError = roundTasks.some((task) => task.status === 'error' || task.outputErrors?.length)
   const responseOutput = scrubDeletedOutputs(ctx, tasks, ctx.accumulatedOutputItems)
-  const limitNotice = reachedToolLimit ? `已达到最大工具调用次数（${maxToolCalls}），已停止自动续跑。` : ''
+  const limitNotice = reachedToolLimit ? t('agentOrchestrator.maxToolCallsReached', { count: maxToolCalls }) : ''
   const joinedText = textSegments.join('\n\n').trim()
   const finalContent = [joinedText, limitNotice]
     .filter(Boolean)
@@ -1035,10 +1065,16 @@ function finishAgentRound(ctx: RoundContext, tasks: TaskManager) {
 
   if (!isConversationHiddenByPrivacyMode(conversationId)) {
     const failed = !generated && hasGenerationError
-    const title = failed ? 'Agent 图像生成失败' : generated ? 'Agent 已生成图片' : 'Agent 已回复'
-    const message = generated && hasGenerationError ? '部分失败' : missingDownloads ? '图片未全部下载' : ''
-    useStore.getState().showToast(message ? `${title}，${message}` : title, failed ? 'error' : message ? 'warning' : 'success')
-    showTaskCompletionNotification(title, generated ? `共生成 ${generated} 张图片${message ? `，${message}` : ''}。` : 'Agent 回复已结束。')
+    const title = failed
+      ? t('agentOrchestrator.agentImageGenerationFailed')
+      : generated ? t('agentOrchestrator.agentGeneratedImages') : t('agentOrchestrator.agentReplied')
+    const message = generated && hasGenerationError
+      ? t('agentOrchestrator.someImagesFailed')
+      : missingDownloads ? t('agentOrchestrator.someImagesCouldNotBeDownloaded') : ''
+    useStore.getState().showToast(message ? t('agentOrchestrator.titleMessage', { title, message }) : title, failed ? 'error' : message ? 'warning' : 'success')
+    const count = t('agentOrchestrator.generatedImages', { count: generated })
+    const body = message ? t('agentOrchestrator.valueMessage', { value: count, message }) : t('agentOrchestrator.value', { value: count })
+    showTaskCompletionNotification(title, generated ? body : t('agentOrchestrator.agentReplyComplete'))
   }
 }
 
@@ -1046,7 +1082,7 @@ function handleRoundError(req: RoundRequest, err: unknown) {
   const { conversationId, roundId, controller, activeProfile, requestSettings, startedAt } = req
   if (controller.signal.aborted) {
     if (markAgentRoundStopped(conversationId, roundId)) {
-      useStore.getState().showToast('已停止生成', 'info')
+      useStore.getState().showToast(t('agentOrchestrator.generationStopped'), 'info')
     }
     return
   }
@@ -1099,8 +1135,8 @@ function handleRoundError(req: RoundRequest, err: unknown) {
     }
   })
   if (!isConversationHiddenByPrivacyMode(conversationId)) {
-    useStore.getState().showToast(`Agent 请求失败：${message}`, 'error')
-    showTaskCompletionNotification('Agent 回复失败', '请回到应用查看详情。', 'task-failure')
+    useStore.getState().showToast(t('agentOrchestrator.agentRequestFailed'), 'error')
+    showTaskCompletionNotification(t('agentOrchestrator.agentReplyFailed'), t('common.openTheAppForDetails'), 'task-failure')
   }
 }
 

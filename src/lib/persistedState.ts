@@ -34,10 +34,11 @@ export interface PersistedAppState {
   agentAssetPanelCollapsed: boolean
   favoriteCollections: FavoriteCollection[]
   defaultFavoriteCollectionId: string | null
+  supportPromptDismissed: boolean
+  supportPromptOpen: boolean
+  supportPromptSkippedForImportedData: boolean
   imageSourceUrls: Record<string, string>
-  /** 首次启动时间戳；之前已完成的画廊任务默认视为已查看。 */
-  galleryViewedBaselineAt?: number | null
-  autoRetryFailedTasks?: boolean
+  galleryReadStateInitialized?: boolean
 }
 
 type PersistedStateSource = Omit<PersistedAppState, 'prompt' | 'inputImages' | 'agentConversations'> & {
@@ -57,7 +58,6 @@ type PersistedStateFallback = Pick<
 
 export type NormalizedPersistedAppState = PersistedAppState & {
   syncConfig: SyncConfig
-  galleryViewedBaselineAt: number | null
   previousPresetConfig: PresetConfig | null
   dismissedPresetProfileIds: string[]
   dismissedPresetProviderIds: string[]
@@ -112,16 +112,59 @@ export function createPersistedState(state: PersistedStateSource, includeLegacyA
     agentAssetPanelCollapsed: state.agentAssetPanelCollapsed,
     favoriteCollections: state.favoriteCollections,
     defaultFavoriteCollectionId: state.defaultFavoriteCollectionId,
+    supportPromptDismissed: state.supportPromptDismissed,
+    supportPromptOpen: state.supportPromptOpen,
+    supportPromptSkippedForImportedData: state.supportPromptSkippedForImportedData,
     imageSourceUrls: state.imageSourceUrls,
-    galleryViewedBaselineAt: state.galleryViewedBaselineAt ?? null,
-    autoRetryFailedTasks: state.autoRetryFailedTasks ?? false,
+    galleryReadStateInitialized: state.galleryReadStateInitialized,
   }
 }
 
-export function migratePersistedState(persistedState: unknown, _version?: number): unknown {
+function upgradeGoogleDefaultsRecord(record: Record<string, unknown>): Record<string, unknown> | null {
+  const patch: Record<string, unknown> = {}
+  if (record.streamImages === false) patch.streamImages = true
+  if (record.transparentBackgroundMethod === 'local') patch.transparentBackgroundMethod = 'api'
+  return Object.keys(patch).length ? { ...record, ...patch } : null
+}
+
+function migrateGoogleDefaults(settings: unknown): unknown {
+  if (!isPlainRecord(settings) || !Array.isArray(settings.profiles)) return settings
+  let changed = false
+  const profiles = settings.profiles.map((entry) => {
+    if (!isPlainRecord(entry)) return entry
+    let next = entry
+    if (entry.provider === 'google') {
+      const upgraded = upgradeGoogleDefaultsRecord(next)
+      if (upgraded) {
+        next = upgraded
+        changed = true
+      }
+    }
+    if (isPlainRecord(entry.providerDrafts) && isPlainRecord(entry.providerDrafts.google)) {
+      const upgradedDraft = upgradeGoogleDefaultsRecord(entry.providerDrafts.google)
+      if (upgradedDraft) {
+        next = {
+          ...next,
+          providerDrafts: {
+            ...entry.providerDrafts,
+            google: upgradedDraft,
+          },
+        }
+        changed = true
+      }
+    }
+    return next
+  })
+  return changed ? { ...settings, profiles } : settings
+}
+
+export function migratePersistedState(persistedState: unknown, version?: number): unknown {
   if (!isPlainRecord(persistedState)) return persistedState
+  const needsGoogleDefaultsMigration = (version ?? 0) < 3
   return {
     ...persistedState,
+    ...(needsGoogleDefaultsMigration && 'settings' in persistedState ? { settings: migrateGoogleDefaults(persistedState.settings) } : {}),
+    ...(needsGoogleDefaultsMigration && 'previousPresetConfig' in persistedState ? { previousPresetConfig: migrateGoogleDefaults(persistedState.previousPresetConfig) } : {}),
     agentConversations: stripPersistedAgentConversations(persistedState.agentConversations),
   }
 }
@@ -219,13 +262,13 @@ export function normalizePersistedState(
       agentAssetPanelCollapsed: Boolean(persistedState.agentAssetPanelCollapsed),
       favoriteCollections,
       defaultFavoriteCollectionId: resolveDefaultFavoriteCollectionId(favoriteCollections, preferredDefaultFavoriteCollectionId),
+      supportPromptDismissed: Boolean(persistedState.supportPromptDismissed),
+      supportPromptOpen: Boolean(persistedState.supportPromptOpen),
+      supportPromptSkippedForImportedData: Boolean(persistedState.supportPromptSkippedForImportedData),
       imageSourceUrls: isPlainRecord(persistedState.imageSourceUrls)
         ? Object.fromEntries(Object.entries(persistedState.imageSourceUrls).filter((entry): entry is [string, string] => isHttpUrl(entry[1])))
         : {},
-      galleryViewedBaselineAt: typeof persistedState.galleryViewedBaselineAt === 'number' && Number.isFinite(persistedState.galleryViewedBaselineAt)
-        ? persistedState.galleryViewedBaselineAt
-        : null,
-      autoRetryFailedTasks: persistedState.autoRetryFailedTasks === true,
+      galleryReadStateInitialized: persistedState.galleryReadStateInitialized === true,
       prompt: activeDraft?.prompt ?? '',
       inputImages: activeDraft?.inputImages ?? [],
       maskDraft: activeDraft?.maskDraft ?? null,

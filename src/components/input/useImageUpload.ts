@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { t, translateError } from '../../lib/i18n'
 import { addImageFromFile, useStore } from '../../store'
 import { getTopDialog } from '../../lib/dialogLayers'
 import { ensureImageCached } from '../../lib/imageCache'
@@ -10,14 +11,11 @@ async function handleFiles(files: FileList | File[]) {
       await addImageFromFile(file)
     }
   } catch (err) {
-    useStore.getState().showToast(
-      `图片添加失败：${err instanceof Error ? err.message : String(err)}`,
-      'error',
-    )
+    useStore.getState().showToast(t('imageUpload.couldNotAddImage', { detail: translateError(err) }), 'error')
   }
 }
 
-export function useImageUpload() {
+export function useImageUpload(suspendDragUpload = false) {
   const addInputImage = useStore((s) => s.addInputImage)
   const showToast = useStore((s) => s.showToast)
   const [isDragging, setIsDragging] = useState(false)
@@ -50,6 +48,12 @@ export function useImageUpload() {
 
   // 拖拽图片 - 监听整个页面
   useEffect(() => {
+    if (suspendDragUpload) {
+      dragCounter.current = 0
+      setIsDragging(false)
+      return
+    }
+
     const handleDragEnter = (e: DragEvent) => {
       e.preventDefault()
       e.stopPropagation()
@@ -96,13 +100,13 @@ export function useImageUpload() {
         Promise.all(imageIds.map(async (imageId) => {
           const dataUrl = await ensureImageCached(imageId)
           if (!dataUrl) {
-            showToast('部分图片已不存在', 'error')
+            showToast(t('imageUpload.someImagesAreNoLongerAvailable'), 'error')
             return
           }
           addInputImage(await toReferenceImage(imageId, dataUrl))
         })).then(() => {
-          showToast('已上传图片', 'success')
-        }).catch((err) => showToast(`上传图片失败：${err instanceof Error ? err.message : String(err)}`, 'error'))
+          showToast(t('imageUpload.imagesUploaded'), 'success')
+        }).catch((err) => showToast(t('imageUpload.couldNotUploadImages', { detail: translateError(err) }), 'error'))
       }
     }
 
@@ -117,7 +121,7 @@ export function useImageUpload() {
       document.removeEventListener('dragleave', handleDragLeave)
       document.removeEventListener('drop', handleDrop)
     }
-  }, [addInputImage, showToast])
+  }, [addInputImage, showToast, suspendDragUpload])
 
-  return { isDragging, handleFileUpload }
+  return { isDragging: isDragging && !suspendDragUpload, handleFileUpload }
 }

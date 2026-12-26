@@ -22,21 +22,6 @@ const parts = [
 
 const section = (title, body) => parts.push('', '', RULE, title, RULE, '', body)
 
-section('HarmonyOS Sans SC 字体', [
-  '版权方：Huawei Device Co., Ltd.',
-  '许可：HarmonyOS Sans Fonts License Agreement',
-  '项目地址：https://developer.huawei.com/consumer/cn/design/resource/',
-  '许可证：https://github.com/openharmony/resources/blob/master/LICENSE_Fonts',
-  '',
-  read('third-party-licenses/HarmonyOS-Sans-LICENSE.txt'),
-].join('\n'))
-section('Maple Mono NF CN 字体', [
-  '版权方：The Maple Mono Project Authors',
-  '许可：SIL Open Font License 1.1',
-  '项目地址：https://github.com/subframe7536/maple-font',
-  '',
-  read('third-party-licenses/MapleMono-LICENSE.txt'),
-].join('\n'))
 section('Lobe Icons（设置中 Claude Code、Codex 的图标）', [
   '项目地址：https://github.com/lobehub/lobe-icons',
   '',

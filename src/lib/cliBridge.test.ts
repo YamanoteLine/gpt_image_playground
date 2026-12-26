@@ -86,10 +86,50 @@ async function send(tool: string, args: Record<string, unknown>) {
 describe('CLI 供应商模型列表', () => {
   it('默认只查看当前配置的模型', async () => {
     const original = structuredClone(state.settings)
-    vi.mocked(fetchProviderModels).mockResolvedValueOnce(['example-a', 'example-b'])
+    vi.mocked(fetchProviderModels).mockResolvedValueOnce(['doubao-seedream-5-5-a', 'doubao-seedream-5-5-b'])
     const reply = await send('fetch_profile_models', {})
-    expect(reply.result).toEqual({ text: 'example-a\nexample-b', data: { profile_id: 'seedream', models: ['example-a', 'example-b'] } })
+    expect(reply.result).toEqual({
+      text: 'doubao-seedream-5-5-a\ndoubao-seedream-5-5-b',
+      data: { profile_id: 'seedream', models: ['doubao-seedream-5-5-a', 'doubao-seedream-5-5-b'], unsupported_models: [] },
+    })
     expect(state.settings).toEqual(original)
+  })
+
+  it('过滤不支持的模型并在文本末尾列出原因，追加不支持模型时抛错', async () => {
+    vi.mocked(fetchProviderModels).mockResolvedValueOnce(['gpt-image-2', 'dall-e-3', 'veo-2.0-generate-001'])
+    const listReply = await send('fetch_profile_models', { id: 'gpt' })
+    expect(listReply.error).toBeUndefined()
+    expect(listReply.result.data).toEqual({
+      profile_id: 'gpt',
+      models: ['gpt-image-2'],
+      unsupported_models: [
+        { model: 'dall-e-3', reason: expect.stringContaining('DALL·E') },
+        { model: 'veo-2.0-generate-001', reason: expect.stringContaining('不是支持的文本或图像生成模型') },
+      ],
+    })
+    expect(listReply.result.text).toContain('gpt-image-2')
+    expect(listReply.result.text).toContain('以下不支持的模型已过滤：')
+    expect(listReply.result.text).toContain('dall-e-3（')
+
+    vi.mocked(fetchProviderModels).mockResolvedValueOnce(['gpt-image-2', 'dall-e-3'])
+    const appendReply = await send('fetch_profile_models', { id: 'gpt', append: true, models: ['dall-e-3'] })
+    expect(appendReply.error).toContain('dall-e-3')
+    expect(state.settings.profiles[0].model).toBe('gpt-image-2')
+
+    // 历史配置残留旧模型时，append 过滤掉旧模型后正常保存新增的受支持模型
+    state.settings.profiles[0].model = 'gpt-image-1, gpt-image-2'
+    vi.mocked(fetchProviderModels).mockResolvedValueOnce(['gpt-image-2.6-sunburst', 'dall-e-3'])
+    const cleanedAppend = await send('fetch_profile_models', { id: 'gpt', append: true })
+    expect(cleanedAppend.error).toBeUndefined()
+    expect(cleanedAppend.result.data.models).toEqual(['gpt-image-2', 'gpt-image-2.6-sunburst'])
+    expect(state.settings.profiles[0].model).toBe('gpt-image-2, gpt-image-2.6-sunburst')
+
+    // 远端返回全是不支持模型且原配置无受支持模型时，append 抛错而不静默写回默认模型
+    state.settings.profiles[0].model = 'dall-e-3'
+    vi.mocked(fetchProviderModels).mockResolvedValueOnce(['dall-e-2'])
+    const emptyAppend = await send('fetch_profile_models', { id: 'gpt', append: true })
+    expect(emptyAppend.error).toContain('没有可追加的受支持模型')
+    expect(state.settings.profiles[0].model).toBe('dall-e-3')
   })
 
   it.each([
@@ -255,6 +295,43 @@ describe('CLI Seedream dimensions', () => {
     expect(state.params).toMatchObject({ size: expected, aspect_ratio: 'auto' })
   })
 
+  it('Seedream 按比例使用 4K 后，size auto 回退到 2K', async () => {
+    const params = { aspect_ratio: '16:9', resolution: '4K' }
+    await send('generate_image', { prompt: '测试', ...params })
+    expect(mocks.submitTask.mock.lastCall?.[0].input.prepared.params).toMatchObject({ ...params, size: '3840x2160' })
+    const query = (await send('get_parameters', { size: 'auto' })).result.data.profiles[0].models[0]
+    expect(query.unavailable_reason).toBeUndefined()
+    expect(query.parameters.size.value).toBe('2K')
+    const reply = await send('update_settings', { params: { size: 'auto' } })
+    expect(reply.error).toBeUndefined()
+    expect(state.params).toMatchObject({ size: '2K', aspect_ratio: 'auto', resolution: '2K' })
+  })
+
+  it.each([{ all: true }, { profile_id: 'seedream' }])('从 Gemini 自动比例 4K 草稿查询 Seedream 时回退到 2K：%o', async (args) => {
+    const gemini = createDefaultOpenAIProfile({ id: 'gemini', provider: 'google', model: 'gemini-3.1-flash-image-preview' })
+    state.settings = normalizeSettings({ profiles: [gemini, ...state.settings.profiles], activeProfileId: 'gemini' })
+    state.params = { ...DEFAULT_PARAMS, aspect_ratio: 'auto', resolution: '4K' }
+    const query = await send('get_parameters', args)
+    const model = query.result.data.profiles.find((item: { id: string }) => item.id === 'seedream').models[0]
+    expect(model.unavailable_reason).toBeUndefined()
+    expect(model.parameters).toMatchObject({ aspect_ratio: { value: 'auto' }, resolution: { value: '2K' }, size: { value: '2K' } })
+    expect(state.params.resolution).toBe('4K')
+  })
+
+  it('仅切换到自动比例时同步回退 Seedream 档位和尺寸', async () => {
+    state.params = { ...DEFAULT_PARAMS, aspect_ratio: '16:9', resolution: '4K', size: '3840x2160' }
+    const reply = await send('update_settings', { params: { aspect_ratio: 'auto' } })
+    expect(reply.error).toBeUndefined()
+    expect(state.params).toMatchObject({ aspect_ratio: 'auto', resolution: '2K', size: '2K' })
+  })
+
+  it('仅切换到固定比例时同步写入 Seedream 具体宽高', async () => {
+    state.params = { ...DEFAULT_PARAMS, aspect_ratio: 'auto', resolution: '2K', size: '2K' }
+    const reply = await send('update_settings', { params: { aspect_ratio: '16:9' } })
+    expect(reply.error).toBeUndefined()
+    expect(state.params).toMatchObject({ aspect_ratio: '16:9', resolution: '2K', size: '2730x1536' })
+  })
+
   it('preserves the current custom mode if no size is supplied', async () => {
     state.params = { ...DEFAULT_PARAMS, size: '1281x721', aspect_ratio: 'custom' }
     await send('update_settings', { params: { output_format: 'jpeg' } })
@@ -267,10 +344,17 @@ describe('CLI Seedream dimensions', () => {
     expect(state.params.aspect_ratio).toBeUndefined()
   })
 
-  it('rejects an invalid Seedream size before submitting', async () => {
-    const reply = await send('generate_image', { prompt: '测试', size: '4K' })
-    const query = await send('get_parameters', { all: true, size: '4K' })
-    expect(reply.error).toContain('Seedream size')
+  it('无效尺寸提示仅列出 Seedream 原生档位', async () => {
+    const reply = await send('generate_image', { prompt: '测试', size: '3K' })
+    expect(reply.error).toContain('Seedream size 必须是 auto、1K、1.5K、2K 或正整数宽高')
+    expect(mocks.submitTask).not.toHaveBeenCalled()
+  })
+
+  it.each([{ size: '4K' }, { resolution: '4K' }, { aspect_ratio: 'auto', resolution: '4K' }])('自动比例拒绝显式 4K：%o', async (args) => {
+    const reply = await send('generate_image', { prompt: '测试', ...args })
+    const query = await send('get_parameters', { all: true, ...args })
+    expect(reply.error).toBe('自动比例不支持 4K 分辨率')
+    expect((await send('update_settings', { params: args })).error).toBe(reply.error)
     expect(query.result.data.profiles.find((item: { id: string }) => item.id === 'seedream').models[0].unavailable_reason).toBe(reply.error)
     expect(mocks.submitTask).not.toHaveBeenCalled()
   })
@@ -337,7 +421,7 @@ describe('CLI 比例与档位', () => {
     expect(reply.error).toContain('4K、8K')
   })
 
-  it.each([{ aspect_ratio: '不合法' }, { resolution: '4K' }, { size: '1024x1024', resolution: '2K' }])('无效尺寸设置不修改参数：%s', async (params) => {
+  it.each([{ aspect_ratio: '不合法' }, { resolution: '' }, { resolution: '4K' }, { size: '1024x1024', resolution: '2K' }])('无效尺寸设置不修改参数：%s', async (params) => {
     const original = { ...state.params }
     const reply = await send('update_settings', { params })
     expect(reply.error).toBeTruthy()
@@ -615,7 +699,7 @@ describe('CLI 参数查询', () => {
     expect(result.models[0]).toMatchObject({
       model: 'doubao-seedream-5-5-261028', size_mode: 'seedream', reference_images: { max: 10 }, mask: { enabled: false },
       parameters: {
-        resolution: { value: '2K', enabled: true, options: [{ value: '1K' }, { value: '1.5K' }, { value: '2K' }] },
+        resolution: { value: '2K', enabled: true, options: [{ value: '1K' }, { value: '1.5K' }, { value: '2K' }, { value: '4K', enabled: false, disabled_reason: '自动比例不支持 4K 分辨率' }] },
         quality: { visible: false, enabled: false }, n: { min: 1, max: 10 }, watermark: { value: false },
       },
     })
@@ -842,6 +926,44 @@ describe('CLI 参数查询', () => {
     const invalid = await send('update_settings', { params: { thinking_level: 'medium' } })
     expect(invalid.error).toContain('不支持此思考等级')
     expect(state.params.thinking_level).toBe('high')
+    expect(reply.result.data.profiles[0].models[0].parameters.safety_tolerance).toMatchObject({ visible: false, enabled: false, value: null })
+    expect((await send('update_settings', { params: { safety_tolerance: '6' } })).error).toContain('安全容忍度')
+  })
+
+  it('查询、设置和生成支持 fal.ai Nano Banana 的 safety_tolerance 并校验取值', async () => {
+    state.settings = normalizeSettings({
+      profiles: [createDefaultOpenAIProfile({ id: 'fal', provider: 'fal', apiKey: 'fal-key', model: 'google/nano-banana-3' })],
+      activeProfileId: 'fal',
+    })
+    state.params = { ...DEFAULT_PARAMS, safety_tolerance: undefined }
+    const query = await send('get_parameters', {})
+    expect(query.result.data.profiles[0].models[0].parameters.safety_tolerance).toMatchObject({
+      type: 'enum',
+      value: '4',
+      visible: true,
+      enabled: true,
+      hint: '1 最严格，6 最宽松，默认为 4',
+    })
+    expect(query.result.data.profiles[0].models[0].parameters.safety_tolerance.options.map((o: { value: string }) => o.value)).toEqual(['1', '2', '3', '4', '5', '6'])
+
+    const saved = await send('update_settings', { params: { safety_tolerance: 6 } })
+    expect(saved.error).toBeUndefined()
+    expect(state.params.safety_tolerance).toBe('6')
+    expect((await send('update_settings', { params: { safety_tolerance: '5' } })).error).toBeUndefined()
+    expect(state.params.safety_tolerance).toBe('5')
+    expect((await send('update_settings', { params: { safety_tolerance: 'auto' } })).error).toContain('safety_tolerance 只能是 1、2、3、4、5、6')
+    expect((await send('update_settings', { params: { safety_tolerance: 7 } })).error).toContain('safety_tolerance 只能是 1、2、3、4、5、6')
+    expect((await send('update_settings', { params: { safety_tolerance: 6.5 } })).error).toContain('safety_tolerance 只能是 1、2、3、4、5、6')
+
+    mocks.submitTask.mockResolvedValueOnce(['task-fal'])
+    state.tasks = [{
+      id: 'task-fal', status: 'done', createdAt: 1, finishedAt: 2, elapsed: 1, error: null, prompt: '测试',
+      params: { ...DEFAULT_PARAMS, safety_tolerance: '2' }, inputImageIds: [], outputImages: ['img-1'],
+    }]
+    mocks.invoke.mockImplementation(async (cmd, args) => cmd === 'image_paths' ? args.ids.map((id: string) => `D:/${id}.png`) : undefined)
+    const generated = await send('generate_image', { prompt: '测试', safety_tolerance: 2 })
+    expect(generated.error).toBeUndefined()
+    expect(mocks.submitTask.mock.lastCall?.[0].input.prepared.params.safety_tolerance).toBe('2')
   })
 })
 
@@ -865,6 +987,14 @@ describe('CLI 任务结果', () => {
       { index: 2, error: '生成失败' },
       { index: 3, image_id: 'image-2', width: null, height: null, aspect_ratio: null, resolution: null },
     ])
+  })
+
+  it('按历史任务的模型识别 Seedream 4K 成图', async () => {
+    state.tasks[0].apiProvider = 'fal'
+    state.tasks[0].apiModel = 'bytedance/seedream/v5.5/text-to-image'
+    mocks.dimensions.mockResolvedValueOnce({ width: 3840, height: 2160 })
+    const reply = await send('list_history', {})
+    expect(reply.result.data.tasks[0].outputs[0]).toMatchObject({ aspect_ratio: '16:9', resolution: '4K' })
   })
 
   it('历史区分待恢复任务和最终失败', async () => {
@@ -942,6 +1072,179 @@ describe('CLI API 配置与服务商管理', () => {
       const rejected = await send('save_api_profile', { id: 'gpt', profile: { [field]: 'x' } })
       expect(rejected.error).toContain(field)
     }
+  })
+
+  it('save_api_profile 拒绝不支持的 model、selectedModel、imageGenerationModel 和 svgModel，并校验切换 provider/apiMode 与放行自定义服务商模型', async () => {
+    expect((await send('save_api_profile', { id: 'gpt', profile: { model: 'dall-e-3' } })).error).toContain('dall-e-3')
+    expect((await send('save_api_profile', { id: 'gpt', profile: { model: 123 } })).error).toContain('字符串')
+    expect((await send('save_api_profile', { id: 'gpt', profile: { imageGenerationModel: 'veo-2.0-generate-001' } })).error).toContain('veo-2.0-generate-001')
+    expect((await send('save_api_profile', { id: 'gpt', profile: { svgModel: 'gpt-image-2' } })).error).toContain('gpt-image-2')
+
+    // 历史配置已包含不支持模型时，尝试通过 selectedModel 选中或仅切换 apiMode 也会被校验拒绝
+    state.settings.profiles[0].model = 'gpt-image-2, dall-e-3'
+    expect((await send('save_api_profile', { id: 'gpt', profile: { selectedModel: 'dall-e-3' } })).error).toContain('dall-e-3')
+    expect((await send('save_api_profile', { id: 'gpt', profile: { apiMode: 'responses' } })).error).toContain('dall-e-3')
+
+    // 仅切换 apiMode 为 responses 时，校验已有不支持的 imageGenerationModel
+    state.settings.profiles[0].model = 'gpt-6.2-sol'
+    state.settings.profiles[0].imageGenerationModel = 'veo-2.0-generate-001'
+    expect((await send('save_api_profile', { id: 'gpt', profile: { apiMode: 'responses' } })).error).toContain('veo-2.0-generate-001')
+
+    // 自定义服务商独立模型 ID 放行
+    state.settings = normalizeSettings({
+      ...state.settings,
+      customProviders: [{ id: 'custom-foo', name: 'Custom Foo', submit: { path: 'generate' } }],
+    })
+    const savedCustom = await send('save_api_profile', { profile: { name: '自定义', provider: 'custom-foo', baseUrl: 'https://foo.example.com', apiKey: 'k', model: 'my-custom-v1' } })
+    expect(savedCustom.error).toBeUndefined()
+    expect(savedCustom.result.data.model).toBe('my-custom-v1')
+
+    // 原 OpenAI 配置残留的 svgModel 不应阻塞切换到 Google / 字节跳动 / xAI 等原生图像服务商
+    state.settings = normalizeSettings({
+      activeProfileId: 'with-svg',
+      profiles: [createDefaultOpenAIProfile({ id: 'with-svg', provider: 'openai', apiKey: 'k', model: 'gpt-image-2.6-sunburst', svgModel: 'gpt-6.2-sol' })],
+    })
+    const switchedToGoogle = await send('save_api_profile', { id: 'with-svg', profile: { provider: 'google', model: 'gemini-nano-banana-3' } })
+    expect(switchedToGoogle.error).toBeUndefined()
+    expect(switchedToGoogle.result.data.provider).toBe('google')
+
+    // 原生图像服务商原样回写携带的 imageGenerationModel / svgModel 字段时不被误拦
+    const roundTripGoogle = await send('save_api_profile', {
+      id: 'with-svg',
+      profile: {
+        provider: 'google',
+        model: 'gemini-nano-banana-3',
+        imageGenerationModel: 'gpt-image-2.6-sunburst',
+        svgModel: 'gpt-6.2-sol',
+      },
+    })
+    expect(roundTripGoogle.error).toBeUndefined()
+
+    // 纯生图配置（openai images）在 save_api_profile 中直接拦截 Gemini 文本模型，与生图入口一致
+    expect((await send('save_api_profile', {
+      id: 'with-svg',
+      profile: { provider: 'openai', apiMode: 'images', model: 'gemini-3-pro' },
+    })).error).toContain('不支持直接生成图像')
+
+    // fal 支持 svgModel，拒绝不支持的 svgModel；xai / bytedance 忽略切换前残留的 svgModel
+    const falBadSvg = await send('save_api_profile', {
+      profile: { name: 'fal', provider: 'fal', apiKey: 'fal-key', model: 'openai/gpt-image-2.6/sunburst', svgModel: 'gpt-image-2' },
+    })
+    expect(falBadSvg.error).toContain('svgModel')
+    expect(falBadSvg.error).toContain('gpt-image-2')
+
+    for (const [provider, model] of [['xai', 'grok-imagine-image-2.0'], ['bytedance', 'doubao-seedream-5-5-261028']] as const) {
+      const switched = await send('save_api_profile', { id: 'with-svg', profile: { provider, model } })
+      expect(switched.error).toBeUndefined()
+    }
+
+    // 切回 openai 时校验已有不合法的 svgModel；从 responses 切回 images 时不误拦残留的 imageGenerationModel
+    state.settings = normalizeSettings({
+      activeProfileId: 'stale-svg',
+      profiles: [createDefaultOpenAIProfile({ id: 'stale-svg', provider: 'google', apiKey: 'k', model: 'gemini-nano-banana-3', svgModel: 'gpt-image-2' })],
+    })
+    expect((await send('save_api_profile', {
+      id: 'stale-svg',
+      profile: { provider: 'openai', model: 'gpt-image-2.6-sunburst' },
+    })).error).toContain('svgModel')
+
+    state.settings = normalizeSettings({
+      activeProfileId: 'resp-to-img',
+      profiles: [createDefaultOpenAIProfile({ id: 'resp-to-img', provider: 'openai', apiMode: 'responses', apiKey: 'k', model: 'gpt-image-2.6-sunburst', imageGenerationModel: 'veo-2.0-generate-001' })],
+    })
+    expect((await send('save_api_profile', {
+      id: 'resp-to-img',
+      profile: { apiMode: 'images' },
+    })).error).toBeUndefined()
+  })
+
+  it('save_api_profile 新建 Responses 配置默认开启 streamImages，显式传入和更新已有配置仍尊重原值', async () => {
+    for (const provider of ['openai', 'new-api'] as const) {
+      const created = await send('save_api_profile', {
+        profile: { name: `${provider}-resp`, provider, baseUrl: 'https://api.example.com/v1', apiKey: 'k', apiMode: 'responses' },
+      })
+      expect(created.error).toBeUndefined()
+      expect(created.result.data).toMatchObject({ provider, apiMode: 'responses', streamImages: true })
+
+      const explicitOff = await send('save_api_profile', {
+        profile: { name: `${provider}-resp-off`, provider, baseUrl: 'https://api.example.com/v1', apiKey: 'k', apiMode: 'responses', streamImages: false },
+      })
+      expect(explicitOff.error).toBeUndefined()
+      expect(explicitOff.result.data).toMatchObject({ provider, apiMode: 'responses', streamImages: false })
+    }
+
+    const imagesProfile = await send('save_api_profile', {
+      profile: { name: 'img-default', baseUrl: 'https://api.example.com/v1', apiKey: 'k' },
+    })
+    expect(imagesProfile.result.data).toMatchObject({ apiMode: 'images', streamImages: false })
+
+    // 更新已有配置切换 apiMode 且未传 streamImages 时保留已有开关值
+    const updated = await send('save_api_profile', {
+      id: imagesProfile.result.data.id,
+      profile: { apiMode: 'responses', model: 'gpt-6.2-sol' },
+    })
+    expect(updated.error).toBeUndefined()
+    expect(updated.result.data).toMatchObject({ apiMode: 'responses', streamImages: false })
+  })
+
+  it('get_parameters 在自定义供应商仅配置 excluded 时返回离散 allowed_values', async () => {
+    state.settings = normalizeSettings({
+      activeProfileId: 'excl',
+      profiles: [createDefaultOpenAIProfile({ id: 'excl', provider: 'custom-excl', apiKey: 'k', model: 'example-model' })],
+      customProviders: [{
+        id: 'custom-excl',
+        name: 'Excluded',
+        submit: { path: 'generate', body: { n: '$params.n' } },
+        capabilityRules: [{ params: { n: { min: 1, max: 5, excluded: [3] } } }],
+      }],
+    })
+    const reply = await send('get_parameters', {})
+    expect(reply.error).toBeUndefined()
+    expect(reply.result.data.profiles[0].models[0].parameters.n).toMatchObject({
+      min: 1,
+      max: 5,
+      allowed_values: [1, 2, 4, 5],
+    })
+  })
+
+  it('generate_image 与 get_parameters 拦截或标出不支持的模型、new-api Gemini 文本模型与 SVG 编写模型', async () => {
+    state.settings = normalizeSettings({
+      activeProfileId: 'bad',
+      profiles: [createDefaultOpenAIProfile({ id: 'bad', provider: 'openai', apiKey: 'test-key', model: 'dall-e-3' })],
+    })
+    const generated = await send('generate_image', { prompt: '测试' })
+    expect(generated.error).toContain('DALL·E')
+    expect(mocks.submitTask).not.toHaveBeenCalled()
+
+    const paramsReply = await send('get_parameters', {})
+    expect(paramsReply.result.data.profiles[0].models[0].unavailable_reason).toContain('DALL·E')
+
+    // new-api Responses 模式下选中 Gemini 文本模型时在生图与参数查询中均应标出不支持直接生图
+    state.settings = normalizeSettings({
+      activeProfileId: 'newapi-gemini-text',
+      profiles: [createDefaultOpenAIProfile({ id: 'newapi-gemini-text', provider: 'new-api', apiMode: 'responses', baseUrl: 'https://newapi.example.com', apiKey: 'test-key', model: 'gemini-3-pro' })],
+    })
+    expect((await send('generate_image', { prompt: '测试' })).error).toContain('不支持直接生成图像')
+    expect((await send('get_parameters', {})).result.data.profiles[0].models[0].unavailable_reason).toContain('不支持直接生成图像')
+
+    // 输出 SVG 且 svgModel 不受支持时拦截
+    state.settings = normalizeSettings({
+      activeProfileId: 'svg-bad',
+      profiles: [createDefaultOpenAIProfile({ id: 'svg-bad', provider: 'openai', apiMode: 'images', apiKey: 'test-key', model: 'gpt-image-2.6-sunburst', svgModel: 'gpt-image-2' })],
+    })
+    expect((await send('generate_image', { prompt: '测试', output_format: 'svg' })).error).toContain('不支持作为文本模型使用')
+    expect((await send('get_parameters', { output_format: 'svg' })).result.data.profiles[0].models[0].unavailable_reason).toContain('不支持作为文本模型使用')
+    expect((await send('get_parameters', { output_format: 'png' })).result.data.profiles[0].models[0].unavailable_reason).toBeUndefined()
+
+    // 显式覆盖 imageSize 的自定义服务商即使使用旧模型 ID 也可通过 generate_image 校验
+    state.settings = normalizeSettings({
+      activeProfileId: 'custom-sized',
+      customProviders: [{ id: 'custom-sized', name: 'Sized', imageSize: { mode: 'pixels' }, submit: { path: 'generate', body: { prompt: '$prompt' } } }],
+      profiles: [createDefaultOpenAIProfile({ id: 'custom-sized', provider: 'custom-sized', apiKey: 'test-key', model: 'gpt-image-1' })],
+    })
+    mocks.submitTask.mockClear()
+    await send('generate_image', { prompt: '测试' })
+    expect(mocks.submitTask).toHaveBeenCalledOnce()
   })
 
   it('delete_api_profile 清理复用状态并记录同步删除墓碑', async () => {

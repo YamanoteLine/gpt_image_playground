@@ -105,7 +105,7 @@ describe('MarkdownRenderer 安全性', () => {
   it('公式不执行 \\href 等需要信任的命令，普通公式正常渲染', async () => {
     const el = await render(MALICIOUS_MARKDOWN)
 
-    expect(el.querySelector('.katex')).not.toBeNull()
+    expect(el.querySelector('.katex math')).not.toBeNull()
     expect(el.querySelector('.katex a')).toBeNull()
     expect(el.querySelector('.katex [id="x"]')).toBeNull()
   })

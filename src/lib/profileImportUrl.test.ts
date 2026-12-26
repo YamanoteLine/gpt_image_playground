@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BUILT_IN_PROVIDER_IDS, createDefaultOpenAIProfile, DEFAULT_FAL_BASE_URL, normalizeApiProfile } from '../providers/profileConfig'
 import { DEFAULT_SETTINGS, normalizeSettings } from '../store/settingsSchema'
 import { importCustomProviderSettingsFromJson } from '../providers/presetMerge'
+import { setLanguage } from './i18n'
 import { createProfileImportUrl } from './profileImportUrl'
 import { buildSettingsFromUrlParams } from './urlSettings'
 import { parseDefaultApiUrl } from './defaultApiUrl'
@@ -253,9 +254,19 @@ describe('内置服务商分享链接', () => {
     expect(parseDefaultApiUrl(link).baseUrl).toBe(profile.baseUrl)
     expect(params.get('apiKey')).toBe(profile.apiKey)
     expect(params.get('model')).toBe(profile.model)
-    for (const key of ['apiMode', 'imageGenerationModel', 'reasoningEffort', 'streamImages', 'streamPartialImages']) {
+    for (const key of ['apiMode', 'imageGenerationModel']) {
       expect(params.has(key)).toBe(responses)
     }
+    expect(params.has('reasoningEffort')).toBe(responses || provider === 'google')
+    if (provider === 'google') {
+      const withEffort = { ...profile, model: 'gemini-4-hydrogen', reasoningEffort: 'high' as const }
+      const effortUrl = new URL(createProfileImportUrl('https://example.com', withEffort, undefined, { includeApiKey: true, useNewApiAddress: false, useNewApiKey: false, useNewApiModel: false }))
+      expect(effortUrl.searchParams.get('reasoningEffort')).toBe('high')
+      const importedEffort = normalizeSettings(buildSettingsFromUrlParams(DEFAULT_SETTINGS, effortUrl.searchParams))
+      expect(importedEffort.profiles.find((item) => item.id === importedEffort.activeProfileId)?.reasoningEffort).toBe('high')
+    }
+    expect(params.has('streamImages')).toBe(responses || provider === 'google')
+    expect(params.has('streamPartialImages')).toBe(responses)
     expect(params.has('codexCli')).toBe(responses || provider === 'sb2api-async')
     expect(params.has('responseFormatB64Json')).toBe(!['google', 'fal'].includes(provider))
     expect(params.has('svgReasoningEffort')).toBe(responses)
@@ -293,6 +304,57 @@ describe('内置服务商分享链接', () => {
     const next = normalizeSettings(buildSettingsFromUrlParams(DEFAULT_SETTINGS, params))
     expect(next.profiles.find((item) => item.id === next.activeProfileId)).toMatchObject(patch)
   })
+
+  it.each(['google', 'xai', 'bytedance'] as const)('%s 分享链接不带出切换前残留的 svgModel 与不支持的推理/流式字段', (provider) => {
+    const source = normalizeApiProfile({
+      id: 'native-leftover',
+      provider,
+      apiKey: 'example-key',
+      svgModel: 'gpt-6.2-sol',
+      svgReasoningEffort: 'high',
+      reasoningEffort: 'high',
+      streamPartialImages: 3,
+    })
+    const params = new URL(createProfileImportUrl('https://example.test', source, undefined, SHARE_OPTIONS)).searchParams
+    expect(params.has('svgModel')).toBe(false)
+    expect(params.has('svgReasoningEffort')).toBe(false)
+    expect(params.has('streamPartialImages')).toBe(false)
+    expect(params.has('reasoningEffort')).toBe(provider === 'google')
+
+    const existing = normalizeSettings({ profiles: [source] })
+    const reimported = normalizeSettings(buildSettingsFromUrlParams(existing, params))
+    expect(reimported.profiles).toHaveLength(1)
+    expect(reimported.activeProfileId).toBe(source.id)
+
+    const crafted = new URLSearchParams({ provider, apiKey: 'example-key', svgModel: 'gpt-6.2-sol', svgReasoningEffort: 'high', reasoningEffort: 'high', streamPartialImages: '3' })
+    const parsed = parseDefaultApiUrl(`https://example.test/?${crafted}`)
+    expect(parsed.svgModel).toBeUndefined()
+    expect(parsed.svgReasoningEffort).toBeUndefined()
+    expect(parsed.streamPartialImages).toBeUndefined()
+    expect(parsed.reasoningEffort).toBe(provider === 'google' ? 'high' : undefined)
+  })
+
+  it('fal 分享链接保留 svgModel 但忽略不支持的 svgReasoningEffort 与 reasoningEffort', () => {
+    const source = normalizeApiProfile({
+      id: 'fal-svg',
+      provider: 'fal',
+      apiKey: 'fal-key',
+      svgModel: 'gpt-6.2-sol',
+      svgReasoningEffort: 'high',
+      reasoningEffort: 'high',
+    })
+    const params = new URL(createProfileImportUrl('https://example.test', source, undefined, SHARE_OPTIONS)).searchParams
+    expect(params.get('svgModel')).toBe('gpt-6.2-sol')
+    expect(params.has('svgReasoningEffort')).toBe(false)
+    expect(params.has('reasoningEffort')).toBe(false)
+    const imported = normalizeSettings(buildSettingsFromUrlParams(DEFAULT_SETTINGS, params))
+    expect(imported.profiles.find((item) => item.id === imported.activeProfileId)).toMatchObject({
+      provider: 'fal',
+      svgModel: 'gpt-6.2-sol',
+      svgReasoningEffort: undefined,
+      reasoningEffort: undefined,
+    })
+  })
 })
 
 it('部署 Key 仅用于初始配置，无 Key 的分享链接预览和导入均为空', async () => {
@@ -320,4 +382,46 @@ it('部署 Key 仅用于初始配置，无 Key 的分享链接预览和导入均
     const next = buildSettingsFromUrlParams(DEFAULT_SETTINGS, params)
     expect(next.profiles?.find((p) => p.id === next.activeProfileId)).toMatchObject({ provider, apiKey: '' })
   }
+})
+
+describe('默认配置名与手动中文名的分享导入', () => {
+  afterEach(() => {
+    setLanguage('zh-CN')
+  })
+
+  it('省略自动生成的默认/新配置名，英文导入按当前语言展示默认名，手动填写的中文名原样保留', () => {
+    setLanguage('en')
+    const stockDefault = createDefaultOpenAIProfile({ baseUrl: 'https://share.example.test/v1', apiKey: 'k1' })
+    const stockNew = createDefaultOpenAIProfile({ id: 'openai-m42gt5-abc12', name: '新配置', baseUrl: 'https://share.example.test/v1', apiKey: 'k2' })
+
+    for (const source of [stockDefault, stockNew]) {
+      const flatUrl = new URL(createProfileImportUrl('https://example.test', source, undefined, SHARE_OPTIONS))
+      expect(flatUrl.searchParams.has('profileName')).toBe(false)
+      const imported = normalizeSettings(buildSettingsFromUrlParams(DEFAULT_SETTINGS, flatUrl.searchParams))
+      const added = imported.profiles.find((p) => p.id === imported.activeProfileId)!
+      expect(added.name).toBe('URL parameter configuration')
+      // 再次导入或导回原配置均复用已有配置
+      expect(describeImportLink(flatUrl.searchParams, imported).hasConfigChanges).toBe(false)
+      expect(describeImportLink(flatUrl.searchParams, normalizeSettings({ profiles: [source] })).hasConfigChanges).toBe(false)
+
+      const provider = { id: 'custom-share', name: 'Custom Share', submit: { path: 'generate' } }
+      const customSource = { ...source, provider: provider.id }
+      const jsonUrl = new URL(createProfileImportUrl('https://example.test', customSource, provider, SHARE_OPTIONS))
+      expect(JSON.parse(jsonUrl.searchParams.get('settings')!).profiles[0]).not.toHaveProperty('name')
+      const importedJson = normalizeSettings(buildSettingsFromUrlParams(DEFAULT_SETTINGS, jsonUrl.searchParams))
+      const addedJson = importedJson.profiles.find((p) => p.id === importedJson.activeProfileId)!
+      expect(addedJson.name).toBe('URL parameter configuration')
+      expect(describeImportLink(jsonUrl.searchParams, importedJson).hasConfigChanges).toBe(false)
+      expect(describeImportLink(jsonUrl.searchParams, normalizeSettings({ customProviders: [provider], profiles: [customSource] })).hasConfigChanges).toBe(false)
+    }
+
+    // 用户手动填写的中文名（含“默认”“我的配置”）保留原名，不误翻译
+    for (const [id, name] of [['custom-id', '默认'], ['default-openai', '我的配置']] as const) {
+      const manual = createDefaultOpenAIProfile({ id, name, baseUrl: 'https://manual.example.test/v1', apiKey: 'k3' })
+      const url = new URL(createProfileImportUrl('https://example.test', manual, undefined, SHARE_OPTIONS))
+      expect(url.searchParams.get('profileName')).toBe(name)
+      const imported = normalizeSettings(buildSettingsFromUrlParams(DEFAULT_SETTINGS, url.searchParams))
+      expect(imported.profiles.find((p) => p.id === imported.activeProfileId)?.name).toBe(name)
+    }
+  })
 })

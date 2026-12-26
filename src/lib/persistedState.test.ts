@@ -41,6 +41,9 @@ function source(settings: AppSettings = DEFAULT_SETTINGS) {
     agentAssetPanelCollapsed: false,
     favoriteCollections: [collectionA],
     defaultFavoriteCollectionId: collectionA.id,
+    supportPromptDismissed: false,
+    supportPromptOpen: false,
+    supportPromptSkippedForImportedData: false,
     imageSourceUrls: {},
   }
 }
@@ -57,18 +60,6 @@ function fallback() {
 }
 
 describe('persisted state codec', () => {
-  it('persists the one-time gallery viewed baseline while treating old data as uninitialized', () => {
-    const original = { ...source(), galleryViewedBaselineAt: 123, autoRetryFailedTasks: true }
-    const persisted = createPersistedState(original)
-
-    expect(persisted.galleryViewedBaselineAt).toBe(123)
-    expect(persisted.autoRetryFailedTasks).toBe(true)
-    expect(normalizePersistedState(persisted, fallback())?.state.galleryViewedBaselineAt).toBe(123)
-    expect(normalizePersistedState(persisted, fallback())?.state.autoRetryFailedTasks).toBe(true)
-    expect(normalizePersistedState({ settings: {} }, fallback())?.state.galleryViewedBaselineAt).toBe(null)
-    expect(normalizePersistedState({ settings: {} }, fallback())?.state.autoRetryFailedTasks).toBe(false)
-  })
-
   it.each([undefined, 'custom-image-model', '', '   '])('restores profile and legacy top-level tool model %s without autofilling', (imageGenerationModel) => {
     const profile = { apiMode: 'responses', model: 'legacy-text-model', ...(imageGenerationModel === undefined ? {} : { imageGenerationModel }) }
     for (const settings of [profile, { profiles: [profile] }]) {
@@ -170,6 +161,38 @@ describe('persisted state codec', () => {
     expect(serialized).toContain('image_generation_call')
     expect(serialized).not.toContain('legacy-base64')
     expect(migratePersistedState('invalid', 1)).toBe('invalid')
+  })
+
+  it('migrates Google streamImages and transparentBackgroundMethod defaults only for persisted versions < 3', () => {
+    const raw = {
+      settings: {
+        profiles: [
+          { id: 'g', provider: 'google', streamImages: false, transparentBackgroundMethod: 'local' },
+          {
+            id: 'o',
+            provider: 'openai',
+            streamImages: false,
+            transparentBackgroundMethod: 'local',
+            providerDrafts: { google: { streamImages: false, transparentBackgroundMethod: 'local' } },
+          },
+        ],
+      },
+      previousPresetConfig: {
+        profiles: [
+          { id: 'g', provider: 'google', streamImages: false, transparentBackgroundMethod: 'local' },
+        ],
+      },
+    }
+    const migrated = migratePersistedState(raw, 2) as typeof raw
+    expect(migrated.settings.profiles[0]).toMatchObject({ streamImages: true, transparentBackgroundMethod: 'api' })
+    expect(migrated.settings.profiles[1]).toMatchObject({ streamImages: false, transparentBackgroundMethod: 'local' })
+    expect(migrated.settings.profiles[1].providerDrafts?.google).toMatchObject({ streamImages: true, transparentBackgroundMethod: 'api' })
+    expect(migrated.previousPresetConfig.profiles[0]).toMatchObject({ streamImages: true, transparentBackgroundMethod: 'api' })
+
+    const current = migratePersistedState(raw, 3) as typeof raw
+    expect(current.settings.profiles[0]).toMatchObject({ streamImages: false, transparentBackgroundMethod: 'local' })
+    expect(current.settings.profiles[1].providerDrafts?.google).toMatchObject({ streamImages: false, transparentBackgroundMethod: 'local' })
+    expect(current.previousPresetConfig.profiles[0]).toMatchObject({ streamImages: false, transparentBackgroundMethod: 'local' })
   })
 
   it('normalizes legacy conversations, active ID, and top-level Agent draft fallback', () => {

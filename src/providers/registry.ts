@@ -1,6 +1,6 @@
-import type { ApiMode, ApiProfile, ApiProvider, AppSettings, BuiltInApiProvider, CustomProviderDefinition, TaskParams } from '../types'
-import { customProviderSupportsNativeTransparentBackground } from '../domain/image/customCapabilities'
-import { getImageModelFamily } from '../domain/image/modelCatalog'
+import type { ApiProfile, ApiProvider, AppSettings, BuiltInApiProvider, CustomProviderDefinition, TaskParams } from '../types'
+import { localizeApiProviderLabel, t } from '../lib/i18n'
+import { supportsNativeTransparentBackground } from '../domain/image/modelCatalog'
 import { getActiveApiProfile, normalizeSettings } from '../store/settingsSchema'
 import { callModelCompatImageApi, fetchOpenAICompatModels, fetchXaiModels } from './compatAdapters'
 import { OPENAI_IMAGE_TASK_PROVIDER, SUB2API_PROVIDER } from './customProviderSchema'
@@ -25,11 +25,6 @@ const IMAGE_FEATURES = {
   asyncRecovery: false,
   openAICompatible: false,
   nativeTransparent: () => false,
-}
-
-function supportsNativeTransparent(provider: ApiProvider, model: string, apiMode: ApiMode = 'images') {
-  const family = getImageModelFamily({ provider, model, apiMode })
-  return !family || family === 'seedream'
 }
 
 const generateCompatible: ProviderAdapter['generate'] = (opts, profile, prepared) =>
@@ -59,12 +54,12 @@ function customAdapter(provider: CustomProviderDefinition): ProviderAdapter {
     features: {
       ...IMAGE_FEATURES, ...CUSTOM_PROFILE_OPTIONS, apiProxy: !usesQueue, openAICompatible: true,
       modelList: Boolean(provider.modelList), asyncRecovery: canPoll,
-      nativeTransparent: (model) => supportsNativeTransparent(provider.id, model) && customProviderSupportsNativeTransparentBackground(provider, model),
+      nativeTransparent: (model) => supportsNativeTransparentBackground({ provider: provider.id, model, apiMode: 'images' }, provider),
     },
     ...customModelCatalog(provider.modelList),
     generate(opts, profile, { output }) {
       const request = output.request
-      if (!request) throw new Error('缺少自定义服务商请求映射')
+      if (!request) throw new Error(t('runtimeErrors.missingCustomProviderRequestMapping'))
       const callSingle = (options: CallApiOptions) => callCustomHttpImageApi(options, profile, request, output)
       return output.concurrent ? callConcurrentImageRequests(opts, callSingle) : callSingle(opts)
     },
@@ -79,7 +74,7 @@ const openai: ProviderAdapter = {
   features: {
     ...IMAGE_FEATURES, ...BUILT_IN_PROFILE_OPTIONS.openai, apiProxy: true,
     openAICompatible: true, asyncRecovery: true,
-    nativeTransparent: (model, mode) => supportsNativeTransparent('openai', model, mode),
+    nativeTransparent: (model, apiMode = 'images') => supportsNativeTransparentBackground({ provider: 'openai', model, apiMode }),
   },
   fetchModels: fetchCompatible,
   generate: (opts, profile, prepared) => prepared.output.family
@@ -91,8 +86,14 @@ const builtins = {
   openai,
   google: {
     id: 'google', label: NATIVE_IMAGE_PROVIDERS.google.name, kind: 'builtin',
-    defaults: { baseUrl: NATIVE_IMAGE_PROVIDERS.google.baseUrl, apiVersion: NATIVE_IMAGE_PROVIDERS.google.apiVersion, apiKeyPlaceholder: 'AIza...', defaultModel: NATIVE_IMAGE_PROVIDERS.google.model },
-    features: { ...IMAGE_FEATURES, ...BUILT_IN_PROFILE_OPTIONS.google },
+    defaults: {
+      baseUrl: NATIVE_IMAGE_PROVIDERS.google.baseUrl,
+      apiVersion: NATIVE_IMAGE_PROVIDERS.google.apiVersion,
+      apiKeyPlaceholder: 'AIza...',
+      defaultModel: NATIVE_IMAGE_PROVIDERS.google.model,
+      defaultStreamImages: () => getDefaultStreamImages('google', 'images'),
+    },
+    features: { ...IMAGE_FEATURES, ...BUILT_IN_PROFILE_OPTIONS.google, nativeTransparent: (model, apiMode = 'images') => supportsNativeTransparentBackground({ provider: 'google', model, apiMode }) },
     fetchModels: (profile, opts) => fetchGoogleModels(profile, opts.useProxy, opts.signal, opts.mapping),
     generate: callGoogleImageApi,
   },
@@ -106,14 +107,14 @@ const builtins = {
   bytedance: {
     id: 'bytedance', label: NATIVE_IMAGE_PROVIDERS.bytedance.name, kind: 'builtin',
     defaults: { baseUrl: NATIVE_IMAGE_PROVIDERS.bytedance.baseUrl, apiVersion: NATIVE_IMAGE_PROVIDERS.bytedance.apiVersion, defaultModel: NATIVE_IMAGE_PROVIDERS.bytedance.model },
-    features: { ...IMAGE_FEATURES, ...BUILT_IN_PROFILE_OPTIONS.bytedance, asyncRecovery: true, nativeTransparent: () => true },
+    features: { ...IMAGE_FEATURES, ...BUILT_IN_PROFILE_OPTIONS.bytedance, asyncRecovery: true, nativeTransparent: (model, apiMode = 'images') => supportsNativeTransparentBackground({ provider: 'bytedance', model, apiMode }) },
     fetchModels: fetchCompatible, generate: generateCompatible, pollAsyncJob: pollCompatible,
   },
   'new-api': {
     ...openai,
     id: 'new-api', label: 'New API',
     defaults: { ...openai.defaults, baseUrl: '' },
-    features: { ...openai.features, nativeTransparent: (model, mode) => supportsNativeTransparent('new-api', model, mode) },
+    features: { ...openai.features, nativeTransparent: (model, apiMode = 'images') => supportsNativeTransparentBackground({ provider: 'new-api', model, apiMode }) },
     generate: (opts, profile, prepared) => prepared.output.family === 'gemini'
       ? callGoogleImageApi(opts, profile, prepared) : openai.generate(opts, profile, prepared),
   },
@@ -123,11 +124,11 @@ const builtins = {
   fal: {
     id: 'fal', label: 'fal.ai', kind: 'builtin',
     defaults: { baseUrl: DEFAULT_FAL_BASE_URL, apiVersion: 'v1', apiKeyPlaceholder: 'FAL_KEY', defaultModel: DEFAULT_FAL_MODEL_LIST },
-    features: { ...IMAGE_FEATURES, ...BUILT_IN_PROFILE_OPTIONS.fal, asyncRecovery: true, nativeTransparent: (model) => supportsNativeTransparent('fal', model) },
+    features: { ...IMAGE_FEATURES, ...BUILT_IN_PROFILE_OPTIONS.fal, asyncRecovery: true, nativeTransparent: (model) => supportsNativeTransparentBackground({ provider: 'fal', model, apiMode: 'images' }) },
     fetchModels: (profile, opts) => fetchFalModels(profile, opts.signal, opts.mapping),
     generate: callFalAiImageApi,
     async pollAsyncJob(profile, job, params, signal) {
-      if (!job.endpoint) throw new Error('fal.ai 异步任务缺少端点')
+      if (!job.endpoint) throw new Error(t('runtimeErrors.falAsyncTaskMissingEndpoint'))
       return getFalQueuedImageResult(profile, job.endpoint, job.jobId, params, signal)
     },
   },
@@ -144,7 +145,7 @@ export function findProviderAdapter(settings: Pick<AppSettings, 'customProviders
 
 export function getProviderAdapter(settings: Pick<AppSettings, 'customProviders'>, providerId: ApiProvider): ProviderAdapter {
   const adapter = findProviderAdapter(settings, providerId)
-  if (!adapter) throw new Error(`找不到服务商：${providerId}`)
+  if (!adapter) throw new Error(t('runtimeErrors.providerNotFound', { providerId }))
   return adapter
 }
 
@@ -159,12 +160,12 @@ export async function callImageApi(opts: CallApiOptions): Promise<CallApiResult>
 
 export async function fetchProviderModels(profile: ApiProfile, useProxy: boolean, signal: AbortSignal, mapping?: CustomProviderDefinition['modelList']): Promise<string[]> {
   const adapter = builtinAdapters.get(profile.provider) ?? customModelCatalog(mapping)
-  if (!adapter.fetchModels) throw new Error('自定义服务商尚未配置模型列表映射')
+  if (!adapter.fetchModels) throw new Error(t('settingsMessages.thisCustomProviderHasNoModelList'))
   return adapter.fetchModels(profile, { useProxy, signal, mapping })
 }
 
 export async function pollProviderAsyncJob(settings: Pick<AppSettings, 'customProviders'>, profile: ApiProfile, job: { jobId: string; endpoint?: string }, params: TaskParams, signal?: AbortSignal): Promise<CallApiResult> {
   const adapter = getProviderAdapter(settings, profile.provider)
-  if (!adapter.pollAsyncJob) throw new Error(`${adapter.label} 不支持异步任务恢复`)
+  if (!adapter.pollAsyncJob) throw new Error(t('runtimeErrors.providerDoesNotSupportAsyncRecovery', { provider: localizeApiProviderLabel(profile.provider, adapter.label) }))
   return adapter.pollAsyncJob(profile, job, params, signal)
 }

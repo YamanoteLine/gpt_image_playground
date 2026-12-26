@@ -6,6 +6,7 @@ import { getFalErrorMessage } from '../providers/fal'
 import { resolveCustomProviderModel } from '../domain/image'
 import { createTaskDonePatch, createTaskErrorPatch, getRecoverableTaskJob, getTaskAsyncJob } from '../lib/taskState'
 import { useStore, isAgentTask } from '../store/state'
+import { t } from '../lib/i18n'
 import {
   getTaskApiProfile, updateTaskInStore, isNetworkRecoverableError, deleteUnreferencedImageIds, getRawErrorPayload,
   storeGalleryResult, storeAgentImageResult, showTaskCompletionNotification, showTaskFailureNotification, isTaskHiddenByPrivacyMode,
@@ -17,9 +18,14 @@ export const taskRequestControllers = new Map<string, AbortController>()
 const recoveryTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const pollingTasks = new Set<string>()
 let continueAgentRound: ((taskId: string) => Promise<void>) | undefined
+let retryFailedTaskAutomatically: ((taskId: string) => Promise<boolean>) | undefined
 
 export function setAgentRecoveryContinuationHandler(handler: (taskId: string) => Promise<void>) {
   continueAgentRound = handler
+}
+
+export function setAutomaticRetryHandler(handler: (taskId: string) => Promise<boolean>) {
+  retryFailedTaskAutomatically = handler
 }
 
 export function getTaskQueueCallbacks(taskId: string, controller: AbortController): Pick<CallApiOptions, 'onFalRequestEnqueued' | 'onCustomTaskEnqueued'> {
@@ -119,10 +125,13 @@ async function completeRecoveredTask(task: TaskRecord, profile: ApiProfile, resu
   state.setTaskStreamPreview(task.id)
   void deleteUnreferencedImageIds(partialImageIds)
   if (!isTaskHiddenByPrivacyMode(task)) {
-    const source = job.kind === 'fal' ? 'fal.ai 任务' : '自定义异步任务'
-    const message = fields.remoteOutputs?.length ? `图片已生成，其中 ${fields.remoteOutputs.length} 张未下载` : `${source}已恢复，共 ${fields.outputImages.length} 张图片`
+    const source = job.kind === 'fal' ? t('asyncRecovery.falAiTask') : t('asyncRecovery.customAsynchronousTask')
+    const count = fields.outputImages.length
+    const message = fields.remoteOutputs?.length
+      ? t('asyncRecovery.imagesGeneratedCouldNotBeDownloaded', { remoteOutputsCount: fields.remoteOutputs.length })
+      : t('asyncRecovery.recoveredWithImages', { count, source })
     state.showToast(message, fields.remoteOutputs?.length ? 'warning' : 'success')
-    if (!agent) showTaskCompletionNotification('图像生成完成', `${message}。`)
+    if (!agent) showTaskCompletionNotification(t('common.imageGenerationComplete'), t('common.message', { message }))
   }
   if (agent) void continueAgentRound?.(task.id)
 }
@@ -156,11 +165,17 @@ async function recoverAsyncTask(taskId: string) {
       return
     }
     const error = (job.kind === 'fal' ? getFalErrorMessage(err) : null) ?? (err instanceof Error ? err.message : String(err))
+    const automaticRetryEnabled = useStore.getState().settings.automationEnabled && !isAgentTask(task)
     updateTaskInStore(taskId, {
       ...createTaskErrorPatch(task, error, Date.now()),
+      autoRetryTracked: automaticRetryEnabled || task.autoRetryTracked,
       ...getRawErrorPayload(err),
     })
-    if (!useStore.getState().autoRetryFailedTasks || isAgentTask(task)) showTaskFailureNotification(task)
+    const latestTask = useStore.getState().tasks.find((item) => item.id === taskId)
+    const retried = automaticRetryEnabled && latestTask && retryFailedTaskAutomatically
+      ? await retryFailedTaskAutomatically(taskId).catch(() => false)
+      : false
+    if (!retried) showTaskFailureNotification(task)
     if (isAgentTask(task)) void continueAgentRound?.(taskId)
   } finally {
     if (taskRequestControllers.get(taskId) === controller) {

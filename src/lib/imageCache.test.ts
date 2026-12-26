@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const db = vi.hoisted(() => ({
-  CURRENT_THUMBNAIL_MAX_SIZE: 720,
   CURRENT_THUMBNAIL_VERSION: 2,
   getImage: vi.fn(),
   getImageMeta: vi.fn(),
@@ -22,9 +21,7 @@ import {
   clearImageCaches,
   deleteImageCacheEntry,
   ensureImageThumbnailCached,
-  ensureImageCached,
   ensureImageDimensionsCached,
-  loadTemporaryImageThumbnail,
   getCachedImage,
   scheduleMissingThumbnailBackfill,
   scheduleThumbnailBackfill,
@@ -61,16 +58,12 @@ describe('imageCache', () => {
     for (let i = 0; i < 200; i++) {
       cacheThumbnail(`thumbnail-${i}`, {
         src: `thumbnail-data-${i}`,
-        width: 1,
-        height: 1,
         thumbnailVersion: db.CURRENT_THUMBNAIL_VERSION,
       })
     }
     await expect(ensureImageThumbnailCached('thumbnail-0')).resolves.toMatchObject({ src: 'thumbnail-data-0' })
     cacheThumbnail('thumbnail-200', {
       src: 'thumbnail-data-200',
-      width: 1,
-      height: 1,
       thumbnailVersion: db.CURRENT_THUMBNAIL_VERSION,
     })
     imageBlob.getThumbnailSource.mockResolvedValue({
@@ -82,27 +75,6 @@ describe('imageCache', () => {
     expect(imageBlob.getThumbnailSource).toHaveBeenCalledWith('thumbnail-1', db.CURRENT_THUMBNAIL_VERSION)
   })
 
-  it('caps full image data URL cache by estimated bytes as well as entry count', () => {
-    cacheImage('large-image', `data:image/png;base64,${'x'.repeat(17 * 1024 * 1024)}`)
-    expect(getCachedImage('large-image')).toBeUndefined()
-  })
-
-  it('deduplicates concurrent full image reads and does not recache after deletion', async () => {
-    db.getImage.mockResolvedValue({ dataUrl: 'data:image/png;base64,shared' })
-    const [first, second] = await Promise.all([ensureImageCached('shared'), ensureImageCached('shared')])
-    expect(first).toBe(second)
-    expect(db.getImage).toHaveBeenCalledOnce()
-
-    clearImageCaches()
-    let finish!: (value: { dataUrl: string }) => void
-    db.getImage.mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
-    const pending = ensureImageCached('deleted-while-reading')
-    deleteImageCacheEntry('deleted-while-reading')
-    finish({ dataUrl: 'data:image/png;base64,stale' })
-    await pending
-    expect(getCachedImage('deleted-while-reading')).toBeUndefined()
-  })
-
   it('keeps thumbnails in use and revokes blob URLs only after the last user leaves', () => {
     const revoke = vi.fn()
     URL.revokeObjectURL = revoke
@@ -110,7 +82,7 @@ describe('imageCache', () => {
     const releaseA = subscribeImageThumbnail('shown', () => {})
     const releaseB = subscribeImageThumbnail('shown', () => {})
     cacheThumbnail('shown', { src: 'blob:shown', thumbnailVersion: version })
-    for (let i = 0; i < 200; i++) cacheThumbnail(`other-${i}`, { src: `blob:other-${i}`, width: 1, height: 1, thumbnailVersion: version })
+    for (let i = 0; i < 200; i++) cacheThumbnail(`other-${i}`, { src: `blob:other-${i}`, thumbnailVersion: version })
 
     // 最久未用但正在显示的项被跳过，淘汰下一个
     expect(revoke.mock.calls).toEqual([['blob:other-0']])
@@ -130,38 +102,6 @@ describe('imageCache', () => {
     cacheThumbnail('data', { src: 'data:image/webp;base64,AA==', thumbnailVersion: version })
     clearImageCaches()
     expect(revoke).not.toHaveBeenCalledWith('data:image/webp;base64,AA==')
-  })
-
-  it('limits thumbnail cache by estimated decoded pixel memory, not only entry count', () => {
-    const revoke = vi.fn()
-    URL.revokeObjectURL = revoke
-    const version = db.CURRENT_THUMBNAIL_VERSION
-    for (let i = 0; i < 60; i++) {
-      cacheThumbnail(`large-${i}`, { src: `blob:large-${i}`, width: 720, height: 720, thumbnailVersion: version })
-    }
-    expect(revoke).toHaveBeenCalledWith('blob:large-0')
-    expect(revoke).toHaveBeenCalledWith('blob:large-43')
-    expect(revoke).not.toHaveBeenCalledWith('blob:large-44')
-  })
-
-  it('临时缩略图租约在组件关闭后释放共享缓存引用和独立 Blob URL', async () => {
-    const revoke = vi.fn()
-    URL.revokeObjectURL = revoke
-    const version = db.CURRENT_THUMBNAIL_VERSION
-    cacheThumbnail('cached', { src: 'blob:cached', thumbnailVersion: version })
-    const cachedLease = await loadTemporaryImageThumbnail('cached')
-    cacheThumbnail('cached', { src: 'blob:cached-next', thumbnailVersion: version })
-    expect(revoke).not.toHaveBeenCalledWith('blob:cached')
-    cachedLease?.release()
-    expect(revoke).toHaveBeenCalledWith('blob:cached')
-
-    imageBlob.getThumbnailSource.mockResolvedValueOnce({ src: 'blob:temporary', thumbnailVersion: version })
-    const temporaryLease = await loadTemporaryImageThumbnail('temporary')
-    expect(temporaryLease?.src).toBe('blob:temporary')
-    temporaryLease?.release()
-    temporaryLease?.release()
-    expect(revoke).toHaveBeenCalledWith('blob:temporary')
-    expect(revoke).toHaveBeenCalledTimes(2)
   })
 
   it('only caches thumbnails from the current version', async () => {
@@ -276,7 +216,7 @@ describe('imageCache', () => {
 
   it('先返回已有缩略图，宽高补全后同时通知卡片和详情', async () => {
     db.getImageMeta.mockResolvedValue({ id: 'image' })
-    imageBlob.getThumbnailSource.mockResolvedValue({ src: 'ready-thumbnail', thumbnailVersion: db.CURRENT_THUMBNAIL_VERSION })
+    imageBlob.getThumbnailSource.mockResolvedValue({ src: 'ready-thumbnail', thumbnailVersion: 2 })
     let finish!: (size: { width: number; height: number }) => void
     db.getImageDimensions.mockReturnValue(new Promise((resolve) => { finish = resolve }))
     const onThumbnail = vi.fn()
@@ -297,10 +237,10 @@ describe('imageCache', () => {
 
   it('宽高补全与缩略图重建共享并发额度，可见图片优先', async () => {
     db.getImageMeta.mockResolvedValue({ id: 'image' })
-    cacheThumbnail('visible', { src: 'visible-thumbnail', thumbnailVersion: db.CURRENT_THUMBNAIL_VERSION })
+    cacheThumbnail('visible', { src: 'visible-thumbnail', thumbnailVersion: 2 })
     let finish!: (size: { width: number; height: number }) => void
     db.getImageDimensions.mockReturnValue(new Promise((resolve) => { finish = resolve }))
-    db.getImageThumbnail.mockResolvedValue({ thumbnailDataUrl: 'background-thumbnail', width: 1000, height: 1000, thumbnailVersion: db.CURRENT_THUMBNAIL_VERSION })
+    db.getImageThumbnail.mockResolvedValue({ thumbnailDataUrl: 'background-thumbnail', width: 1000, height: 1000, thumbnailVersion: 2 })
     scheduleThumbnailBackfill(['background'])
     const detail = ensureImageDimensionsCached('visible')
 
@@ -317,7 +257,7 @@ describe('imageCache', () => {
 
   it('缺少缩略图时详情复用重建结果，不另行解析宽高', async () => {
     db.getImageMeta.mockResolvedValue({ id: 'image' })
-    db.getImageThumbnail.mockResolvedValue({ thumbnailDataUrl: 'new-thumbnail', width: 2496, height: 1664, thumbnailVersion: db.CURRENT_THUMBNAIL_VERSION })
+    db.getImageThumbnail.mockResolvedValue({ thumbnailDataUrl: 'new-thumbnail', width: 2496, height: 1664, thumbnailVersion: 2 })
     const first = ensureImageDimensionsCached('image')
     const second = ensureImageDimensionsCached('image')
     await vi.advanceTimersByTimeAsync(250)
@@ -329,7 +269,7 @@ describe('imageCache', () => {
 
   it('宽高读取失败后结束等待，后续访问可以重试', async () => {
     db.getImageMeta.mockResolvedValue({ id: 'image' })
-    cacheThumbnail('image', { src: 'ready-thumbnail', thumbnailVersion: db.CURRENT_THUMBNAIL_VERSION })
+    cacheThumbnail('image', { src: 'ready-thumbnail', thumbnailVersion: 2 })
     db.getImageDimensions.mockResolvedValueOnce(undefined)
     const first = ensureImageDimensionsCached('image')
     await vi.advanceTimersByTimeAsync(250)
@@ -344,8 +284,8 @@ describe('imageCache', () => {
     db.getImageMeta.mockResolvedValue({ width: 1000, height: 1000 })
     const finish = new Map<string, (size: { width: number; height: number }) => void>()
     db.getImageDimensions.mockImplementation((id: string) => new Promise((resolve) => finish.set(id, resolve)))
-    cacheThumbnail('a', { src: 'thumb-a', thumbnailVersion: db.CURRENT_THUMBNAIL_VERSION })
-    cacheThumbnail('b', { src: 'thumb-b', thumbnailVersion: db.CURRENT_THUMBNAIL_VERSION })
+    cacheThumbnail('a', { src: 'thumb-a', thumbnailVersion: 2 })
+    cacheThumbnail('b', { src: 'thumb-b', thumbnailVersion: 2 })
     const notifyA = vi.fn()
     const notifyB = vi.fn()
     const releaseA = subscribeImageThumbnail('a', notifyA)
@@ -370,10 +310,10 @@ describe('imageCache', () => {
     scheduleThumbnailBackfill(['a'])
     await vi.advanceTimersByTimeAsync(250)
     deleteImageCacheEntry('a')
-    finish({ thumbnailDataUrl: 'late', width: 1000, height: 1000, thumbnailVersion: db.CURRENT_THUMBNAIL_VERSION })
+    finish({ thumbnailDataUrl: 'late', width: 1000, height: 1000, thumbnailVersion: 2 })
     await vi.runAllTimersAsync()
     expect(await ensureImageThumbnailCached('a')).toBeUndefined()
-    db.getImageThumbnail.mockResolvedValue({ thumbnailDataUrl: 'new', width: 1000, height: 1000, thumbnailVersion: db.CURRENT_THUMBNAIL_VERSION })
+    db.getImageThumbnail.mockResolvedValue({ thumbnailDataUrl: 'new', width: 1000, height: 1000, thumbnailVersion: 2 })
     await vi.runAllTimersAsync()
     expect(await ensureImageThumbnailCached('a')).toMatchObject({ src: 'new' })
   })
